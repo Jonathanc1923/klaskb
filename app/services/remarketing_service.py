@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 from app.database import db_session
+from app.models.contact import Contact
 from app.models.remarketing import RemarketingCampaign, RemarketingLog
 from app.services.contact_service import query_contacts_by_dates
 from app.services.media_service import resolve_session_media_path
@@ -294,6 +295,12 @@ class RemarketingManager:
 
                     log_id = next_log.id
                     phone = next_log.phone
+                    contact_row = db.get(Contact, next_log.contact_id) if next_log.contact_id else None
+                    target_jid = (
+                        contact_row.jid
+                        if (contact_row is not None and contact_row.jid)
+                        else f"{phone}@s.whatsapp.net"
+                    )
                     message_text = camp.message_text or ""
                     media_rel_path = camp.media_rel_path
                     media_filename = camp.media_filename
@@ -313,7 +320,7 @@ class RemarketingManager:
                     await self.pause_campaign(session_id, campaign_id)
                     continue
 
-                # Enviar mensaje simulando escritura humana (2-4s)
+                # Enviar mensaje simulando escritura humana (2-4s) respetando JID (@s.whatsapp.net o @lid)
                 typing_sec = random.uniform(2.0, 4.0)
                 send_error: str | None = None
                 try:
@@ -322,6 +329,7 @@ class RemarketingManager:
                         await whatsapp_manager.send_and_record_media(
                             session_id=session_id,
                             phone=phone,
+                            jid=target_jid,
                             file_path=file_path,
                             rel_path=media_rel_path,
                             original_filename=media_filename or file_path.name,
@@ -335,6 +343,7 @@ class RemarketingManager:
                         await whatsapp_manager.send_and_record_text(
                             session_id=session_id,
                             phone=phone,
+                            jid=target_jid,
                             text=message_text,
                             is_remarketing=True,
                             typing_sec=typing_sec,

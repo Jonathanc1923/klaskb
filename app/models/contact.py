@@ -53,6 +53,7 @@ class Contact(Base):
             "session_id": self.session_id,
             "phone": self.phone,
             "jid": self.jid,
+            "is_lid": bool(self.jid and self.jid.endswith("@lid")),
             "profile_name": self.profile_name,
             "display_name": self.profile_name or f"+{self.phone}",
             "first_contact_date": self.first_contact_date,

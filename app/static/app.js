@@ -289,6 +289,14 @@ function whatsappApp(initialToday) {
                 }
                 this.chats.unshift(contact);
 
+                // Mantener sincronizado el contador de Clientes por Día en tiempo real
+                const cIdx = this.contacts.findIndex(c => c.id === contact.id);
+                if (cIdx !== -1) {
+                    this.contacts[cIdx] = { ...this.contacts[cIdx], ...contact };
+                } else if (this.selectedContactDates.length === 0 && !this.contactDateStart && !this.contactDateEnd && !this.contactSearch.trim()) {
+                    this.contacts.unshift(contact);
+                }
+
                 if (this.selectedChatId === contact.id) {
                     if (!this.messages.some(m => m.id === message.id)) {
                         this.messages.push(message);

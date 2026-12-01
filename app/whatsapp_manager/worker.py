@@ -359,6 +359,99 @@ class SessionWorker:
             pass
         return None
 
+    def _resolve_peer_identity(self, client: Any, source: Any, info: Any, is_from_me: bool) -> tuple[str, str] | None:
+        """
+        Resuelve el teléfono real (@s.whatsapp.net) incluso cuando WhatsApp entrega el mensaje
+        con LID (@lid). Orden de resolución:
+        1. Campos alternos SenderAlt / RecipientAlt / Chat / Sender con Server == 's.whatsapp.net'.
+        2. Conversión vía client.get_pn_from_lid(lid_jid) usando la tabla LID de whatsmeow.
+        3. Fallback seguro conservando el JID @lid exacto para que las respuestas y remarketing
+           se envíen correctamente a <lid>@lid (nunca a <lid>@s.whatsapp.net).
+        """
+        chat_obj = getattr(source, "Chat", None)
+        sender_obj = getattr(source, "Sender", None)
+        sender_alt = getattr(source, "SenderAlt", None) or getattr(info, "SenderAlt", None)
+        recipient_alt = getattr(source, "RecipientAlt", None) or getattr(info, "RecipientAlt", None)
+
+        if is_from_me:
+            candidates = [recipient_alt, chat_obj]
+        else:
+            candidates = [sender_alt, sender_obj, chat_obj, recipient_alt]
+
+        # 1. Buscar JID con número real (@s.whatsapp.net)
+        for jid_obj in candidates:
+            if jid_obj is None:
+                continue
+            server = str(getattr(jid_obj, "Server", "") or "").strip()
+            user = clean_phone(str(getattr(jid_obj, "User", "") or ""))
+            if user and server == "s.whatsapp.net":
+                return user, f"{user}@s.whatsapp.net"
+
+        # 2. Si viene como @lid, resolver el número real con get_pn_from_lid
+        lid_obj = None
+        for jid_obj in candidates:
+            if jid_obj is None:
+                continue
+            server = str(getattr(jid_obj, "Server", "") or "").strip()
+            user = clean_phone(str(getattr(jid_obj, "User", "") or ""))
+            if user and server == "lid":
+                lid_obj = jid_obj
+                break
+
+        if lid_obj is not None and hasattr(client, "get_pn_from_lid"):
+            try:
+                pn_jid = client.get_pn_from_lid(lid_obj)
+                pn_user = clean_phone(str(getattr(pn_jid, "User", "") or ""))
+                pn_server = str(getattr(pn_jid, "Server", "") or "").strip()
+                if pn_user and pn_server in ("s.whatsapp.net", ""):
+                    logger.info(
+                        "[%s] LID %s@lid resuelto a teléfono real +%s",
+                        self.session_id,
+                        getattr(lid_obj, "User", ""),
+                        pn_user,
+                    )
+                    return pn_user, f"{pn_user}@s.whatsapp.net"
+            except Exception as exc:
+                logger.debug("[%s] get_pn_from_lid no pudo resolver LID: %s", self.session_id, exc)
+
+        # 3. Fallback: conservar el JID original (incluyendo @lid si aplica)
+        for jid_obj in candidates:
+            if jid_obj is None:
+                continue
+            server = str(getattr(jid_obj, "Server", "") or "").strip() or "s.whatsapp.net"
+            user = clean_phone(str(getattr(jid_obj, "User", "") or ""))
+            if user:
+                return user, f"{user}@{server}"
+
+        return None
+
+    def _build_target_jid(self, target: str) -> Any:
+        """Construye un JID de neonize respetando el servidor real (@s.whatsapp.net o @lid)."""
+        raw = (target or "").strip()
+        if "@" in raw:
+            user_part, server_part = raw.split("@", 1)
+            user = clean_phone(user_part)
+            server = server_part.strip() or "s.whatsapp.net"
+            return build_jid(user, server=server)
+        return build_jid(clean_phone(raw), server="s.whatsapp.net")
+
+    def resolve_lid_to_pn(self, jid_str: str) -> tuple[str, str] | None:
+        """Intenta resolver un JID @lid existente a número de teléfono real (@s.whatsapp.net)."""
+        if not jid_str or "@lid" not in jid_str or not self.is_connected():
+            return None
+        if not hasattr(self.client, "get_pn_from_lid"):
+            return None
+        try:
+            lid_jid = self._build_target_jid(jid_str)
+            pn_jid = self.client.get_pn_from_lid(lid_jid)
+            pn_user = clean_phone(str(getattr(pn_jid, "User", "") or ""))
+            pn_server = str(getattr(pn_jid, "Server", "") or "").strip()
+            if pn_user and pn_server in ("s.whatsapp.net", ""):
+                return pn_user, f"{pn_user}@s.whatsapp.net"
+        except Exception:
+            pass
+        return None
+
     def _parse_message_event(self, client: Any, ev: Any) -> dict[str, Any] | None:
         info = getattr(ev, "Info", None)
         if info is None:
@@ -369,8 +462,6 @@ class SessionWorker:
             return None
 
         chat_jid_obj = getattr(source, "Chat", None)
-        sender_jid_obj = getattr(source, "Sender", None)
-
         chat_server = str(getattr(chat_jid_obj, "Server", "") or "")
         chat_user = str(getattr(chat_jid_obj, "User", "") or "")
         is_group = bool(getattr(source, "IsGroup", False)) or chat_server == "g.us"
@@ -383,18 +474,26 @@ class SessionWorker:
         wa_message_id = str(getattr(info, "ID", "") or "")
         push_name = str(getattr(info, "PushName", "") or "").strip() or None
 
-        # Para chats privados, el chat JID identifica siempre al cliente
-        target_user = chat_user or str(getattr(sender_jid_obj, "User", "") or "")
-        phone = clean_phone(target_user)
-        if not phone:
+        resolved = self._resolve_peer_identity(client, source, info, is_from_me)
+        if resolved is None:
             return None
+        phone, jid_str = resolved
 
-        jid_str = f"{phone}@{chat_server or 's.whatsapp.net'}"
         details = extract_message_details(getattr(ev, "Message", None))
 
         # Ignorar eventos de protocolo vacíos (receipts, reacciones vacías, key distribution)
         if not details["text"] and not details["has_media"]:
             return None
+
+        logger.info(
+            "[%s] Mensaje %s de %s (jid=%s, tipo=%s, texto=%r)",
+            self.session_id,
+            "saliente" if is_from_me else "entrante",
+            phone,
+            jid_str,
+            details["message_type"],
+            (details["text"] or "")[:60],
+        )
 
         media_rel_path: str | None = None
         media_filename: str | None = details["filename"]
@@ -443,7 +542,7 @@ class SessionWorker:
 
     # --- Operaciones de envío thread-safe ---
 
-    async def send_typing(self, phone: str, duration_sec: float) -> None:
+    async def send_typing(self, target: str, duration_sec: float) -> None:
         """Simula el estado 'escribiendo...' durante duration_sec antes de responder."""
         if not self.is_connected() or duration_sec <= 0:
             if duration_sec > 0:
@@ -458,11 +557,11 @@ class SessionWorker:
             await asyncio.sleep(duration_sec)
             return
 
-        jid = build_jid(clean_phone(phone))
+        jid = self._build_target_jid(target)
         try:
             await asyncio.to_thread(self.client.send_chat_presence, jid, composing, media_text)
         except Exception as exc:
-            logger.debug("[%s] No se pudo enviar presencia COMPOSING: %s", self.session_id, exc)
+            logger.debug("[%s] No se pudo enviar presencia COMPOSING a %s: %s", self.session_id, target, exc)
 
         await asyncio.sleep(duration_sec)
 
@@ -472,12 +571,12 @@ class SessionWorker:
             except Exception:
                 pass
 
-    async def send_text(self, phone: str, text: str) -> str | None:
+    async def send_text(self, target: str, text: str) -> str | None:
         if not self.is_connected():
             raise RuntimeError(f"La sesión '{self.session_id}' no está conectada a WhatsApp.")
 
-        target_phone = clean_phone(phone)
-        jid = build_jid(target_phone)
+        jid = self._build_target_jid(target)
+        logger.info("[%s] Enviando texto a %s", self.session_id, target)
 
         async with self._send_lock:
             resp = await asyncio.to_thread(self.client.send_message, jid, text)
@@ -485,7 +584,7 @@ class SessionWorker:
 
     async def send_media(
         self,
-        phone: str,
+        target: str,
         file_path: Path,
         *,
         caption: str = "",
@@ -499,10 +598,10 @@ class SessionWorker:
         if not file_path.exists():
             raise FileNotFoundError(f"Archivo multimedia no encontrado: {file_path}")
 
-        target_phone = clean_phone(phone)
-        jid = build_jid(target_phone)
+        jid = self._build_target_jid(target)
         kind = media_kind or detect_media_kind(mime_type, original_filename or file_path.name)
         filename = original_filename or file_path.name
+        logger.info("[%s] Enviando media (%s: %s) a %s", self.session_id, kind, filename, target)
 
         async with self._send_lock:
             resp = await asyncio.to_thread(
@@ -525,20 +624,21 @@ class SessionWorker:
         filename: str,
         mime_type: str,
     ) -> Any:
+        cap = caption or ""
         if kind == "image":
-            return self.client.send_image(jid, file_path_str, caption=caption or None)
+            return self.client.send_image(jid, file_path_str, caption=cap)
         if kind == "video":
-            return self.client.send_video(jid, file_path_str, caption=caption or None)
+            return self.client.send_video(jid, file_path_str, caption=cap)
         if kind == "audio":
             is_ptt = filename.lower().endswith((".ogg", ".opus")) or "ogg" in (mime_type or "").lower()
             resp = self.client.send_audio(jid, file_path_str, ptt=is_ptt)
-            if caption:
-                self.client.send_message(jid, caption)
+            if cap:
+                self.client.send_message(jid, cap)
             return resp
         # document (PDF, DOCX, XLSX, ZIP, etc.)
         return self.client.send_document(
             jid,
             file_path_str,
-            caption=caption or None,
+            caption=cap,
             filename=filename,
         )

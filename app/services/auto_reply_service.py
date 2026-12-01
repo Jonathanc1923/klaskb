@@ -85,6 +85,13 @@ async def handle_auto_reply(
                 break
 
     if matched_rule_data is None:
+        logger.info(
+            "[%s] Sin coincidencia de auto-respuesta para %s (texto=%r, reglas_activas=%d)",
+            session_id,
+            jid,
+            normalized_msg[:60],
+            len(rules),
+        )
         return
 
     low = matched_rule_data["delay_min_sec"]
@@ -95,11 +102,12 @@ async def handle_auto_reply(
     attachments: list[dict] = matched_rule_data["attachments"]
 
     logger.info(
-        "[%s] Regla #%d ('%s') activada para %s (delay=%.1fs, adjuntos=%d)",
+        "[%s] Regla #%d ('%s') activada para %s (jid=%s, delay=%.1fs, adjuntos=%d)",
         session_id,
         matched_rule_data["id"],
         matched_rule_data["name"],
         phone,
+        jid,
         typing_delay,
         len(attachments),
     )
@@ -111,6 +119,7 @@ async def handle_auto_reply(
                 await whatsapp_manager.send_and_record_text(
                     session_id=session_id,
                     phone=phone,
+                    jid=jid,
                     text=response_text,
                     is_auto_reply=True,
                     typing_sec=typing_delay,
@@ -124,6 +133,7 @@ async def handle_auto_reply(
             await whatsapp_manager.send_and_record_media(
                 session_id=session_id,
                 phone=phone,
+                jid=jid,
                 file_path=file_path,
                 rel_path=att["media_rel_path"],
                 original_filename=att["original_filename"],
@@ -141,6 +151,7 @@ async def handle_auto_reply(
             await whatsapp_manager.send_and_record_text(
                 session_id=session_id,
                 phone=phone,
+                jid=jid,
                 text=response_text,
                 is_auto_reply=True,
                 typing_sec=first_typing,
@@ -156,6 +167,7 @@ async def handle_auto_reply(
             await whatsapp_manager.send_and_record_media(
                 session_id=session_id,
                 phone=phone,
+                jid=jid,
                 file_path=file_path,
                 rel_path=att["media_rel_path"],
                 original_filename=att["original_filename"],
@@ -166,4 +178,4 @@ async def handle_auto_reply(
                 typing_sec=gap,
             )
     except Exception:
-        logger.exception("[%s] Error enviando respuesta automática para %s", session_id, phone)
+        logger.exception("[%s] Error enviando respuesta automática para %s (jid=%s)", session_id, phone, jid)

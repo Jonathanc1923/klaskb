@@ -424,6 +424,7 @@ class WhatsAppManager:
         session_id: str,
         phone: str,
         text: str,
+        jid: str | None = None,
         is_auto_reply: bool = False,
         is_remarketing: bool = False,
         typing_sec: float = 0.0,
@@ -432,13 +433,15 @@ class WhatsAppManager:
         if worker is None or not worker.is_connected():
             raise RuntimeError("La sesión no está conectada a WhatsApp.")
 
+        target_jid = jid or f"{phone}@s.whatsapp.net"
         if typing_sec > 0:
-            await worker.send_typing(phone, typing_sec)
+            await worker.send_typing(target_jid, typing_sec)
 
-        wa_msg_id = await worker.send_text(phone, text)
+        wa_msg_id = await worker.send_text(target_jid, text)
         return await self._record_outbound_message(
             session_id=session_id,
             phone=phone,
+            jid=target_jid,
             wa_message_id=wa_msg_id,
             message_type="text",
             content=text,
@@ -457,6 +460,7 @@ class WhatsAppManager:
         mime_type: str,
         media_kind: str,
         caption: str = "",
+        jid: str | None = None,
         is_auto_reply: bool = False,
         is_remarketing: bool = False,
         typing_sec: float = 0.0,
@@ -465,11 +469,12 @@ class WhatsAppManager:
         if worker is None or not worker.is_connected():
             raise RuntimeError("La sesión no está conectada a WhatsApp.")
 
+        target_jid = jid or f"{phone}@s.whatsapp.net"
         if typing_sec > 0:
-            await worker.send_typing(phone, typing_sec)
+            await worker.send_typing(target_jid, typing_sec)
 
         wa_msg_id = await worker.send_media(
-            phone=phone,
+            target=target_jid,
             file_path=file_path,
             caption=caption,
             mime_type=mime_type,
@@ -479,6 +484,7 @@ class WhatsAppManager:
         return await self._record_outbound_message(
             session_id=session_id,
             phone=phone,
+            jid=target_jid,
             wa_message_id=wa_msg_id,
             message_type=media_kind,
             content=caption,
@@ -496,6 +502,7 @@ class WhatsAppManager:
         phone: str,
         wa_message_id: str | None,
         message_type: str,
+        jid: str | None = None,
         content: str = "",
         media_rel_path: str | None = None,
         media_filename: str | None = None,
@@ -504,7 +511,7 @@ class WhatsAppManager:
         is_remarketing: bool = False,
     ) -> dict:
         preview = (content or "").strip() or f"📎 {media_filename or message_type}"
-        jid = f"{phone}@s.whatsapp.net"
+        resolved_jid = jid or f"{phone}@s.whatsapp.net"
         now = datetime.now(timezone.utc)
 
         with db_session() as db:
@@ -512,7 +519,7 @@ class WhatsAppManager:
                 db,
                 session_id=session_id,
                 phone=phone,
-                jid=jid,
+                jid=resolved_jid,
                 preview=preview,
                 is_inbound=False,
                 occurred_at=now,

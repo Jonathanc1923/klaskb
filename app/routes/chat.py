@@ -116,6 +116,7 @@ async def send_chat_message(
             return await whatsapp_manager.send_and_record_media(
                 session_id=session_id,
                 phone=contact.phone,
+                jid=contact.jid,
                 file_path=saved.abs_path,
                 rel_path=saved.rel_path,
                 original_filename=saved.original_filename,
@@ -126,6 +127,7 @@ async def send_chat_message(
         return await whatsapp_manager.send_and_record_text(
             session_id=session_id,
             phone=contact.phone,
+            jid=contact.jid,
             text=clean_text,
         )
     except RuntimeError as exc:
