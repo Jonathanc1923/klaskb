@@ -3,6 +3,22 @@
     display: none !important;
 }
 
+html,
+body {
+    overscroll-behavior: none;
+    height: 100%;
+}
+
+.app-viewport {
+    height: 100vh;
+    height: 100dvh;
+    height: var(--app-height, 100dvh);
+}
+
+.safe-bottom {
+    padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
+}
+
 ::-webkit-scrollbar {
     width: 6px;
     height: 6px;

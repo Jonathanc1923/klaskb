@@ -2,14 +2,14 @@
 <html lang="es" class="dark">
 <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>WA Suite 24/7 — Multisesión, Auto-Respuestas & Remarketing</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
-    <link rel="stylesheet" href="/static/styles.css" />
-    <script src="/static/app.js?v=3"></script>
+    <link rel="stylesheet" href="/static/styles.css?v=4" />
+    <script src="/static/app.js?v=4"></script>
 </head>
-<body class="bg-slate-950 text-slate-100 antialiased h-screen overflow-hidden"
+<body class="bg-slate-950 text-slate-100 antialiased app-viewport overflow-hidden"
       x-data="whatsappApp('{{ today_str }}')"
       x-init="init()">
 
@@ -27,7 +27,7 @@
         </template>
     </div>
 
-    <div class="flex h-screen overflow-hidden">
+    <div class="flex app-viewport overflow-hidden">
         <!-- Sidebar Izquierdo: Sesiones Multisesión 100% Aisladas -->
         <aside class="fixed inset-y-0 left-0 z-30 w-72 bg-slate-900 border-r border-slate-800 flex flex-col transform transition-transform lg:static lg:translate-x-0"
                :class="mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'">
@@ -124,9 +124,10 @@
              class="fixed inset-0 bg-black/60 z-20 lg:hidden"></div>
 
         <!-- Contenido Principal Aislado por Sesión -->
-        <main class="flex-1 flex flex-col min-w-0 overflow-hidden">
-            <!-- Header Superior -->
-            <header class="h-16 bg-slate-900/90 border-b border-slate-800 px-4 flex items-center justify-between gap-3 shrink-0">
+        <main class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+            <!-- Header Superior (se oculta en móvil cuando un chat está abierto a pantalla completa) -->
+            <header class="h-14 sm:h-16 bg-slate-900/90 border-b border-slate-800 px-3 sm:px-4 items-center justify-between gap-3 shrink-0"
+                    :class="(activeTab === 'chat' && selectedChatId) ? 'hidden md:flex' : 'flex'">
                 <div class="flex items-center gap-3 min-w-0">
                     <button @click="mobileSidebarOpen = true"
                             class="lg:hidden p-2 rounded-lg bg-slate-800 text-slate-200">☰</button>
@@ -182,7 +183,8 @@
 
             <!-- Barra de Navegación por Módulos -->
             <template x-if="activeSession">
-                <div class="bg-slate-900/60 border-b border-slate-800 px-4 flex items-center gap-1 overflow-x-auto shrink-0">
+                <div class="bg-slate-900/60 border-b border-slate-800 px-3 sm:px-4 items-center gap-1 overflow-x-auto shrink-0"
+                     :class="(activeTab === 'chat' && selectedChatId) ? 'hidden md:flex' : 'flex'">
                     <button @click="activeTab = 'chat'; fetchChats()"
                             class="px-4 py-3 text-sm font-medium border-b-2 transition whitespace-nowrap flex items-center gap-2"
                             :class="activeTab === 'chat' ? 'border-emerald-500 text-emerald-400' : 'border-transparent text-slate-400 hover:text-slate-200'">
@@ -288,7 +290,7 @@
                 </div>
 
                 <!-- Vista de Conversación -->
-                <div class="flex-1 flex flex-col min-w-0 chat-wallpaper"
+                <div class="flex-1 flex flex-col min-w-0 min-h-0 chat-wallpaper"
                      :class="selectedChatId ? 'flex' : 'hidden md:flex'">
                     <template x-if="!selectedChat">
                         <div class="flex-1 flex items-center justify-center text-slate-500 text-sm p-6 text-center">
@@ -299,9 +301,11 @@
                     <template x-if="selectedChat">
                         <div class="flex-1 flex flex-col min-h-0">
                             <!-- Header del chat -->
-                            <div class="px-4 py-3 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-3">
-                                <div class="flex items-center gap-3 min-w-0">
-                                    <button @click="selectedChatId = null" class="md:hidden text-slate-400 hover:text-white">←</button>
+                            <div class="px-3 sm:px-4 py-2.5 sm:py-3 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+                                <div class="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                                    <button @click="selectedChatId = null"
+                                            class="md:hidden px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-100 hover:bg-slate-700 text-base font-bold shrink-0"
+                                            aria-label="Volver">←</button>
                                     <div class="w-9 h-9 rounded-full bg-emerald-500/20 text-emerald-300 font-bold flex items-center justify-center text-xs shrink-0"
                                          x-text="(selectedChat.display_name || '?').slice(0,2).toUpperCase()"></div>
                                     <div class="min-w-0">
@@ -366,7 +370,7 @@
                             </div>
 
                             <!-- Barra de Composer -->
-                            <div class="p-3 bg-slate-900/95 border-t border-slate-800 space-y-2">
+                            <div class="px-2.5 sm:px-3 pt-2.5 bg-slate-900/95 border-t border-slate-800 space-y-2 shrink-0 safe-bottom">
                                 <template x-if="composerFile">
                                     <div class="flex items-center justify-between bg-slate-800 px-3 py-1.5 rounded-lg text-xs">
                                         <span class="truncate text-emerald-300">📎 <span x-text="composerFile.name"></span></span>
@@ -375,17 +379,18 @@
                                 </template>
 
                                 <form @submit.prevent="sendChatMessage()" class="flex items-center gap-2">
-                                    <label class="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer transition" title="Adjuntar archivo">
+                                    <label class="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer transition shrink-0" title="Adjuntar archivo">
                                         📎
                                         <input id="chat-file-input" type="file" class="hidden" @change="onComposerFileChange($event)" />
                                     </label>
                                     <input type="text"
                                            x-model="composerText"
+                                           @focus="setTimeout(() => scrollChatBottom(), 250)"
                                            placeholder="Escribe un mensaje..."
-                                           class="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-emerald-500" />
+                                           class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-base sm:text-sm text-slate-100 focus:outline-none focus:border-emerald-500" />
                                     <button type="submit"
                                             :disabled="sendingMessage || (!composerText.trim() && !composerFile)"
-                                            class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-sm font-semibold transition">
+                                            class="px-3.5 sm:px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-sm font-semibold transition shrink-0">
                                         <span x-text="sendingMessage ? '...' : 'Enviar'"></span>
                                     </button>
                                 </form>
@@ -396,7 +401,7 @@
             </section>
 
             <!-- ==================== TAB 2: RESPUESTAS AUTOMÁTICAS ==================== -->
-            <section x-show="activeSession && activeTab === 'auto_replies'" x-cloak class="flex-1 overflow-y-auto p-4 sm:p-6">
+            <section x-show="activeSession && activeTab === 'auto_replies'" x-cloak class="flex-1 overflow-y-auto p-4 pb-20 sm:p-6">
                 <div class="max-w-5xl mx-auto space-y-5">
                     <div class="flex flex-wrap items-center justify-between gap-3">
                         <div>
@@ -484,7 +489,7 @@
             </section>
 
             <!-- ==================== TAB 3: CLIENTES POR DÍA ==================== -->
-            <section x-show="activeSession && activeTab === 'contacts'" x-cloak class="flex-1 overflow-y-auto p-4 sm:p-6">
+            <section x-show="activeSession && activeTab === 'contacts'" x-cloak class="flex-1 overflow-y-auto p-4 pb-20 sm:p-6">
                 <div class="max-w-6xl mx-auto space-y-5">
                     <div class="flex flex-wrap items-center justify-between gap-3">
                         <div>
@@ -595,7 +600,7 @@
             </section>
 
             <!-- ==================== TAB 4: REMARKETING ==================== -->
-            <section x-show="activeSession && activeTab === 'remarketing'" x-cloak class="flex-1 overflow-y-auto p-4 sm:p-6">
+            <section x-show="activeSession && activeTab === 'remarketing'" x-cloak class="flex-1 overflow-y-auto p-4 pb-20 sm:p-6">
                 <div class="max-w-6xl mx-auto grid gap-6 lg:grid-cols-12">
                     <!-- Constructor de Campaña -->
                     <div class="lg:col-span-5 p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4 h-fit">

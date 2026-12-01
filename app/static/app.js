@@ -114,6 +114,7 @@ function whatsappApp(initialToday) {
 
         // --- Ciclo de vida ---
         async init() {
+            this.bindMobileViewport();
             await this.fetchSessions();
             this.connectGlobalWs();
 
@@ -121,6 +122,21 @@ function whatsappApp(initialToday) {
                 const saved = localStorage.getItem('wa_active_session_id');
                 const found = this.sessions.find(s => s.id === saved);
                 await this.selectSession(found ? found.id : this.sessions[0].id);
+            }
+        },
+
+        bindMobileViewport() {
+            const updateHeight = () => {
+                const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+                document.documentElement.style.setProperty('--app-height', `${Math.round(h)}px`);
+                if (this.selectedChatId) {
+                    this.$nextTick(() => this.scrollChatBottom());
+                }
+            };
+            updateHeight();
+            window.addEventListener('resize', updateHeight, { passive: true });
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', updateHeight, { passive: true });
             }
         },
 
