@@ -39,13 +39,21 @@ try:
         from neonize.utils import build_jid  # type: ignore
 
     try:
-        from neonize.utils.enum import ChatPresence, ChatPresenceMedia
+        from neonize.utils.enum import ChatPresence, ChatPresenceMedia, Presence
     except ImportError:
         try:
-            from neonize.types import ChatPresence, ChatPresenceMedia  # type: ignore
+            from neonize.utils.enum import ChatPresence, ChatPresenceMedia
+
+            Presence = None  # type: ignore
         except ImportError:
-            ChatPresence = None  # type: ignore
-            ChatPresenceMedia = None  # type: ignore
+            try:
+                from neonize.types import ChatPresence, ChatPresenceMedia  # type: ignore
+
+                Presence = None  # type: ignore
+            except ImportError:
+                ChatPresence = None  # type: ignore
+                ChatPresenceMedia = None  # type: ignore
+                Presence = None  # type: ignore
 
     NEONIZE_AVAILABLE = True
 except Exception as exc:  # pragma: no cover
@@ -53,7 +61,7 @@ except Exception as exc:  # pragma: no cover
     NewClient = None  # type: ignore
     ConnectedEv = DisconnectedEv = LoggedOutEv = MessageEv = PairStatusEv = QREv = None  # type: ignore
     build_jid = None  # type: ignore
-    ChatPresence = ChatPresenceMedia = None  # type: ignore
+    ChatPresence = ChatPresenceMedia = Presence = None  # type: ignore
     logger.warning("neonize no está disponible en este entorno: %s", exc)
 
 
@@ -63,6 +71,14 @@ def _resolve_enum_attr(enum_cls: Any, *candidates: str) -> Any:
     for name in candidates:
         if hasattr(enum_cls, name):
             return getattr(enum_cls, name)
+    # Búsqueda tolerante insensible a mayúsculas/prefijos en __members__
+    members = getattr(enum_cls, "__members__", None)
+    if isinstance(members, dict):
+        lowered_candidates = [c.lower() for c in candidates]
+        for member_name, member_val in members.items():
+            m_low = member_name.lower()
+            if any(cand in m_low for cand in lowered_candidates):
+                return member_val
     return None
 
 
@@ -289,6 +305,8 @@ class SessionWorker:
             phone = self._extract_own_phone(_client)
             if phone:
                 self.phone_number = phone
+            # Anunciar presencia AVAILABLE para que WhatsApp muestre indicadores "escribiendo..."
+            self._send_available_presence_sync(_client)
             logger.info("[%s] Sesión WhatsApp conectada (teléfono=%s)", self.session_id, self.phone_number)
             self._schedule_async(self._on_status_change(self.session_id, "connected", self.phone_number, None))
 
@@ -540,10 +558,21 @@ class SessionWorker:
             "occurred_at": occurred_at,
         }
 
+    def _send_available_presence_sync(self, client: Any | None = None) -> None:
+        """Envía presencia global AVAILABLE (requisito de WhatsApp para mostrar 'escribiendo...')."""
+        target_client = client or self.client
+        if target_client is None or not hasattr(target_client, "send_presence"):
+            return
+        avail = _resolve_enum_attr(Presence, "AVAILABLE", "PRESENCE_AVAILABLE")
+        try:
+            target_client.send_presence(avail if avail is not None else "available")
+        except Exception as exc:
+            logger.debug("[%s] No se pudo enviar presencia AVAILABLE: %s", self.session_id, exc)
+
     # --- Operaciones de envío thread-safe ---
 
-    async def send_typing(self, target: str, duration_sec: float) -> None:
-        """Simula el estado 'escribiendo...' durante duration_sec antes de responder."""
+    async def send_typing(self, target: str, duration_sec: float, *, is_audio: bool = False) -> None:
+        """Simula el estado 'escribiendo...' (o 'grabando audio...') durante duration_sec."""
         if not self.is_connected() or duration_sec <= 0:
             if duration_sec > 0:
                 await asyncio.sleep(duration_sec)
@@ -551,25 +580,53 @@ class SessionWorker:
 
         composing = _resolve_enum_attr(ChatPresence, "CHAT_PRESENCE_COMPOSING", "COMPOSING")
         paused = _resolve_enum_attr(ChatPresence, "CHAT_PRESENCE_PAUSED", "PAUSED")
-        media_text = _resolve_enum_attr(ChatPresenceMedia, "CHAT_PRESENCE_MEDIA_TEXT", "TEXT")
+        if is_audio:
+            media = _resolve_enum_attr(ChatPresenceMedia, "CHAT_PRESENCE_MEDIA_AUDIO", "AUDIO")
+        else:
+            media = _resolve_enum_attr(ChatPresenceMedia, "CHAT_PRESENCE_MEDIA_TEXT", "TEXT")
 
-        if composing is None or media_text is None:
+        if composing is None or media is None:
+            logger.warning(
+                "[%s] Enums de presencia no disponibles (ChatPresence=%s, ChatPresenceMedia=%s)",
+                self.session_id,
+                ChatPresence,
+                ChatPresenceMedia,
+            )
             await asyncio.sleep(duration_sec)
             return
 
         jid = self._build_target_jid(target)
-        try:
-            await asyncio.to_thread(self.client.send_chat_presence, jid, composing, media_text)
-        except Exception as exc:
-            logger.debug("[%s] No se pudo enviar presencia COMPOSING a %s: %s", self.session_id, target, exc)
+        logger.info(
+            "[%s] Simulando '%s' para %s durante %.1fs",
+            self.session_id,
+            "grabando audio..." if is_audio else "escribiendo...",
+            target,
+            duration_sec,
+        )
 
-        await asyncio.sleep(duration_sec)
+        # WhatsApp exige presencia AVAILABLE activa para entregar el estado 'escribiendo...'
+        await asyncio.to_thread(self._send_available_presence_sync)
+
+        # Mantener vivo el indicador renovándolo cada 5 segundos si el delay es largo
+        remaining = float(duration_sec)
+        while remaining > 0 and self.is_connected():
+            try:
+                await asyncio.to_thread(self.client.send_chat_presence, jid, composing, media)
+            except Exception as exc:
+                logger.warning("[%s] Error enviando presencia COMPOSING a %s: %s", self.session_id, target, exc)
+                break
+            chunk = min(5.0, remaining)
+            await asyncio.sleep(chunk)
+            remaining -= chunk
+
+        if remaining > 0:
+            await asyncio.sleep(remaining)
 
         if paused is not None and self.is_connected():
             try:
-                await asyncio.to_thread(self.client.send_chat_presence, jid, paused, media_text)
-            except Exception:
-                pass
+                await asyncio.to_thread(self.client.send_chat_presence, jid, paused, media)
+            except Exception as exc:
+                logger.debug("[%s] Error enviando presencia PAUSED a %s: %s", self.session_id, target, exc)
 
     async def send_text(self, target: str, text: str) -> str | None:
         if not self.is_connected():

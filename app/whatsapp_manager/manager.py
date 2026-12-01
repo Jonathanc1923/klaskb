@@ -435,7 +435,7 @@ class WhatsAppManager:
 
         target_jid = jid or f"{phone}@s.whatsapp.net"
         if typing_sec > 0:
-            await worker.send_typing(target_jid, typing_sec)
+            await worker.send_typing(target_jid, typing_sec, is_audio=False)
 
         wa_msg_id = await worker.send_text(target_jid, text)
         return await self._record_outbound_message(
@@ -471,7 +471,7 @@ class WhatsAppManager:
 
         target_jid = jid or f"{phone}@s.whatsapp.net"
         if typing_sec > 0:
-            await worker.send_typing(target_jid, typing_sec)
+            await worker.send_typing(target_jid, typing_sec, is_audio=(media_kind == "audio"))
 
         wa_msg_id = await worker.send_media(
             target=target_jid,
