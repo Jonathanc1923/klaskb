@@ -90,9 +90,10 @@ class WhatsAppManager:
 
     async def _watchdog_loop(self) -> None:
         """Watchdog 24/7: verifica sesiones activas y reconecta automáticamente si alguna se cae."""
+        check_interval = min(settings.watchdog_interval_sec, 5)
         while self._running:
             try:
-                await asyncio.sleep(settings.watchdog_interval_sec)
+                await asyncio.sleep(check_interval)
                 with db_session() as db:
                     active_sessions = db.execute(
                         select(WhatsAppSession).where(
@@ -123,6 +124,39 @@ class WhatsAppManager:
     def get_qr(self, session_id: str) -> str | None:
         worker = self._workers.get(session_id)
         return worker.qr_data_uri if worker else None
+
+    def get_qr_info(self, session_id: str) -> dict:
+        worker = self._workers.get(session_id)
+        if worker is None:
+            return {"qr_data_uri": None, "qr_seq": 0, "qr_updated_at": None}
+        return {
+            "qr_data_uri": worker.qr_data_uri,
+            "qr_seq": worker.qr_seq,
+            "qr_updated_at": worker.qr_updated_at,
+        }
+
+    async def refresh_qr(self, session_id: str) -> dict:
+        """Fuerza la regeneración inmediata de un nuevo QR si la sesión aún no está vinculada."""
+        worker = self._workers.get(session_id)
+        if worker is not None and worker.is_connected():
+            with db_session() as db:
+                rec = db.get(WhatsAppSession, session_id)
+                if rec is None:
+                    raise ValueError(f"Sesión '{session_id}' no encontrada")
+                return {**rec.to_dict(qr_data_uri=None), **self.get_qr_info(session_id)}
+
+        if worker is not None:
+            worker.stop(mark_paused=False)
+            await asyncio.sleep(0.4)
+            # Descartar referencia antigua para arrancar un hilo limpio inmediatamente
+            self._workers.pop(session_id, None)
+
+        await self.start_session(session_id)
+        with db_session() as db:
+            rec = db.get(WhatsAppSession, session_id)
+            if rec is None:
+                raise ValueError(f"Sesión '{session_id}' no encontrada")
+            return {**rec.to_dict(qr_data_uri=self.get_qr(session_id)), **self.get_qr_info(session_id)}
 
     async def create_session(self, name: str, auto_connect: bool = True) -> dict:
         session_id = f"wa_{uuid.uuid4().hex[:10]}"
@@ -266,7 +300,10 @@ class WhatsAppManager:
             record.last_error = error_msg
             if status == "connected":
                 record.last_connected_at = datetime.now(timezone.utc)
-            payload = record.to_dict(qr_data_uri=self.get_qr(session_id))
+            payload = {
+                **record.to_dict(qr_data_uri=self.get_qr(session_id)),
+                **self.get_qr_info(session_id),
+            }
 
         if payload:
             await ws_manager.broadcast_session_and_global(session_id, "session_status", payload)
@@ -279,7 +316,10 @@ class WhatsAppManager:
                 return
             record.status = "qr_ready"
             record.last_error = None
-            payload = record.to_dict(qr_data_uri=qr_data_uri)
+            payload = {
+                **record.to_dict(qr_data_uri=qr_data_uri),
+                **self.get_qr_info(session_id),
+            }
 
         if payload:
             await ws_manager.broadcast_session_and_global(session_id, "session_qr", payload)

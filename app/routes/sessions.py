@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
@@ -88,13 +88,23 @@ async def logout_session(session_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{session_id}/qr")
-def get_session_qr(session_id: str, db: Session = Depends(get_db)):
+def get_session_qr(session_id: str, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     rec = _get_session_or_404(db, session_id)
+    qr_info = whatsapp_manager.get_qr_info(rec.id)
     return {
         "session_id": rec.id,
         "status": rec.status,
-        "qr_data_uri": whatsapp_manager.get_qr(rec.id),
+        "phone_number": rec.phone_number,
+        "last_error": rec.last_error,
+        **qr_info,
     }
+
+
+@router.post("/{session_id}/qr/refresh")
+async def refresh_session_qr(session_id: str, db: Session = Depends(get_db)):
+    _get_session_or_404(db, session_id)
+    return await whatsapp_manager.refresh_qr(session_id)
 
 
 @router.delete("/{session_id}")

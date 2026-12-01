@@ -20,6 +20,12 @@ function whatsappApp(initialToday) {
 
         showQrModal: false,
         qrModalSessionId: null,
+        qrModalDataUri: null,
+        qrModalSeq: 0,
+        qrModalUpdatedAt: null,
+        qrModalStatus: null,
+        qrRefreshing: false,
+        qrPollTimer: null,
 
         // --- Chat en Vivo ---
         chats: [],
@@ -214,6 +220,31 @@ function whatsappApp(initialToday) {
             };
         },
 
+        _syncSessionUpdate(data, event) {
+            if (!data || !data.id) return;
+            const idx = this.sessions.findIndex(s => s.id === data.id);
+            if (idx !== -1) {
+                this.sessions[idx] = { ...this.sessions[idx], ...data };
+            } else {
+                this.sessions.unshift(data);
+            }
+
+            if (this.showQrModal && this.qrModalSessionId === data.id) {
+                this.qrModalStatus = data.status;
+                if (data.qr_data_uri) {
+                    this.qrModalDataUri = data.qr_data_uri;
+                    if (data.qr_seq) this.qrModalSeq = data.qr_seq;
+                    if (data.qr_updated_at) this.qrModalUpdatedAt = data.qr_updated_at;
+                } else if (data.status !== 'qr_ready') {
+                    this.qrModalDataUri = null;
+                }
+                if (data.status === 'connected') {
+                    this.closeQrModal();
+                    this.notify(`Sesión "${data.name || data.id}" conectada correctamente`, 'success');
+                }
+            }
+        },
+
         handleGlobalEvent(msg) {
             const { event, data } = msg;
             if (event === 'session_created') {
@@ -221,18 +252,12 @@ function whatsappApp(initialToday) {
                 if (idx === -1) this.sessions.unshift(data);
                 else this.sessions[idx] = data;
             } else if (event === 'session_status' || event === 'session_qr') {
-                const idx = this.sessions.findIndex(s => s.id === data.id);
-                if (idx !== -1) {
-                    this.sessions[idx] = { ...this.sessions[idx], ...data };
-                } else {
-                    this.sessions.unshift(data);
-                }
-                if (event === 'session_status' && data.status === 'connected' && this.qrModalSessionId === data.id) {
-                    this.showQrModal = false;
-                    this.notify(`Sesión "${data.name}" conectada correctamente`, 'success');
-                }
+                this._syncSessionUpdate(data, event);
             } else if (event === 'session_deleted') {
                 this.sessions = this.sessions.filter(s => s.id !== data.id);
+                if (this.qrModalSessionId === data.id) {
+                    this.closeQrModal();
+                }
                 if (this.activeSessionId === data.id) {
                     this.activeSessionId = null;
                     if (this.sessions.length > 0) {
@@ -244,6 +269,10 @@ function whatsappApp(initialToday) {
 
         handleSessionEvent(msg) {
             const { event, data } = msg;
+            if (event === 'session_status' || event === 'session_qr') {
+                this._syncSessionUpdate(data, event);
+                return;
+            }
             if (event === 'new_message') {
                 const { message, contact } = data;
                 // Actualizar o insertar contacto en la lista de chats y reordenar arriba
@@ -349,16 +378,86 @@ function whatsappApp(initialToday) {
         },
 
         async openQrModal(sessionId) {
+            this.closeQrModal();
             this.qrModalSessionId = sessionId;
+            const sess = this.sessions.find(s => s.id === sessionId);
+            this.qrModalDataUri = sess?.qr_data_uri || null;
+            this.qrModalStatus = sess?.status || 'connecting';
+            this.qrModalSeq = sess?.qr_seq || 0;
+            this.qrModalUpdatedAt = sess?.qr_updated_at || null;
             this.showQrModal = true;
+
+            await this.pollQrNow();
+            // Polling de respaldo cada 2s mientras el modal está abierto (complementa WebSockets)
+            this.qrPollTimer = setInterval(() => {
+                if (this.showQrModal && this.qrModalSessionId === sessionId) {
+                    this.pollQrNow();
+                } else {
+                    this.closeQrModal();
+                }
+            }, 2000);
+        },
+
+        closeQrModal() {
+            this.showQrModal = false;
+            if (this.qrPollTimer) {
+                clearInterval(this.qrPollTimer);
+                this.qrPollTimer = null;
+            }
+        },
+
+        async pollQrNow() {
+            if (!this.qrModalSessionId) return;
+            const sid = this.qrModalSessionId;
             try {
-                const data = await this.api(`/api/sessions/${sessionId}/qr`);
-                const idx = this.sessions.findIndex(s => s.id === sessionId);
-                if (idx !== -1 && data.qr_data_uri) {
-                    this.sessions[idx].qr_data_uri = data.qr_data_uri;
-                    this.sessions[idx].status = data.status;
+                const data = await this.api(`/api/sessions/${sid}/qr?_t=${Date.now()}`, {
+                    cache: 'no-store',
+                });
+                if (this.qrModalSessionId !== sid) return;
+
+                this.qrModalStatus = data.status;
+                if (data.qr_data_uri) {
+                    this.qrModalDataUri = data.qr_data_uri;
+                    this.qrModalSeq = data.qr_seq || this.qrModalSeq;
+                    this.qrModalUpdatedAt = data.qr_updated_at || this.qrModalUpdatedAt;
+                } else if (data.status !== 'qr_ready') {
+                    this.qrModalDataUri = null;
+                }
+
+                const idx = this.sessions.findIndex(s => s.id === sid);
+                if (idx !== -1) {
+                    this.sessions[idx] = {
+                        ...this.sessions[idx],
+                        status: data.status,
+                        phone_number: data.phone_number || this.sessions[idx].phone_number,
+                        last_error: data.last_error,
+                        qr_data_uri: data.qr_data_uri,
+                        qr_seq: data.qr_seq,
+                        qr_updated_at: data.qr_updated_at,
+                    };
+                }
+
+                if (data.status === 'connected') {
+                    const name = this.sessions[idx]?.name || sid;
+                    this.closeQrModal();
+                    this.notify(`Sesión "${name}" conectada correctamente`, 'success');
                 }
             } catch (_) {}
+        },
+
+        async refreshQr() {
+            if (!this.qrModalSessionId || this.qrRefreshing) return;
+            this.qrRefreshing = true;
+            this.qrModalDataUri = null;
+            try {
+                await this.api(`/api/sessions/${this.qrModalSessionId}/qr/refresh`, { method: 'POST' });
+                this.notify('Generando un nuevo código QR...', 'info');
+                setTimeout(() => this.pollQrNow(), 900);
+            } catch (e) {
+                this.notify(e.message, 'error');
+            } finally {
+                this.qrRefreshing = false;
+            }
         },
 
         async connectSession(sessionId) {

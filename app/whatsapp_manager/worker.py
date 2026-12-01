@@ -29,6 +29,11 @@ try:
     )
 
     try:
+        from neonize.events import QREv
+    except ImportError:
+        QREv = None  # type: ignore
+
+    try:
         from neonize.utils.jid import build_jid
     except ImportError:
         from neonize.utils import build_jid  # type: ignore
@@ -46,7 +51,7 @@ try:
 except Exception as exc:  # pragma: no cover
     NEONIZE_IMPORT_ERROR = str(exc)
     NewClient = None  # type: ignore
-    ConnectedEv = DisconnectedEv = LoggedOutEv = MessageEv = PairStatusEv = None  # type: ignore
+    ConnectedEv = DisconnectedEv = LoggedOutEv = MessageEv = PairStatusEv = QREv = None  # type: ignore
     build_jid = None  # type: ignore
     ChatPresence = ChatPresenceMedia = None  # type: ignore
     logger.warning("neonize no está disponible en este entorno: %s", exc)
@@ -92,6 +97,9 @@ class SessionWorker:
         self.status: str = "disconnected"
         self.phone_number: str | None = None
         self.qr_data_uri: str | None = None
+        self.qr_seq: int = 0
+        self.qr_updated_at: str | None = None
+        self._last_qr_raw: str | None = None
         self.last_error: str | None = None
         self.retry_count: int = 0
         self.next_retry_at: float = 0.0
@@ -129,6 +137,8 @@ class SessionWorker:
             return
 
         self.stop_requested.clear()
+        self.qr_data_uri = None
+        self._last_qr_raw = None
         self.status = "connecting"
         self.last_error = None
         self._schedule_async(self._on_status_change(self.session_id, "connecting", self.phone_number, None))
@@ -143,6 +153,7 @@ class SessionWorker:
     def stop(self, mark_paused: bool = False) -> None:
         self.stop_requested.set()
         self.qr_data_uri = None
+        self._last_qr_raw = None
         if self.client is not None:
             try:
                 self.client.disconnect()
@@ -188,9 +199,18 @@ class SessionWorker:
                     self._on_status_change(self.session_id, "error", self.phone_number, str(exc))
                 )
         finally:
+            was_qr = self.status == "qr_ready"
+            self.qr_data_uri = None
+            self._last_qr_raw = None
             if not self.stop_requested.is_set() and self.status not in ("logged_out", "paused", "error"):
                 self.status = "disconnected"
-                self._bump_backoff()
+                if was_qr:
+                    # Si terminó el ciclo de QR por timeout (~100s), reconectar rápido para emitir un QR nuevo
+                    self.retry_count = 0
+                    self.next_retry_at = time.monotonic() + 2.0
+                    logger.info("[%s] Ciclo de QR finalizado por timeout; generando nuevo QR en 2s...", self.session_id)
+                else:
+                    self._bump_backoff()
                 self._schedule_async(
                     self._on_status_change(self.session_id, "disconnected", self.phone_number, self.last_error)
                 )
@@ -200,30 +220,68 @@ class SessionWorker:
         delay = min(5 * (2 ** min(self.retry_count - 1, 4)), 60)
         self.next_retry_at = time.monotonic() + delay
 
-    def _register_handlers(self, client: Any) -> None:
-        # 1. Callback de QR
-        def on_qr(_client: Any, data_qr: bytes) -> None:
-            if self.stop_requested.is_set():
+    def _handle_raw_qr(self, data_qr: bytes | str) -> None:
+        if self.stop_requested.is_set() or not data_qr:
+            return
+        raw_str = (
+            data_qr.decode("utf-8", errors="ignore").strip()
+            if isinstance(data_qr, bytes) and not data_qr.startswith(b"\x89PNG")
+            else (data_qr.strip() if isinstance(data_qr, str) else None)
+        )
+        # Ignorar señales de control no-QR (timeout/success/error)
+        if raw_str is not None:
+            lowered = raw_str.lower()
+            if lowered in ("", "timeout", "success", "error", "err-client-outdated"):
+                if lowered == "timeout":
+                    self.qr_data_uri = None
+                    self._last_qr_raw = None
+                    logger.info("[%s] QR expirado (timeout); esperando nuevo código...", self.session_id)
                 return
+            if raw_str == self._last_qr_raw:
+                return
+            self._last_qr_raw = raw_str
+
+        data_uri = qr_bytes_to_data_uri(data_qr)
+        self.qr_data_uri = data_uri
+        self.qr_seq += 1
+        self.qr_updated_at = datetime.now(timezone.utc).isoformat()
+        self.status = "qr_ready"
+        self.last_error = None
+        logger.info("[%s] Nuevo código QR generado (#%d)", self.session_id, self.qr_seq)
+        self._schedule_async(self._on_qr_code(self.session_id, data_uri))
+
+    def _register_handlers(self, client: Any) -> None:
+        # 1. Callback principal de QR (neonize/events.py -> self._qr)
+        def on_qr(_client: Any, data_qr: bytes) -> None:
             try:
-                data_uri = qr_bytes_to_data_uri(data_qr)
-                self.qr_data_uri = data_uri
-                self.status = "qr_ready"
-                self.last_error = None
-                logger.info("[%s] Nuevo código QR generado", self.session_id)
-                self._schedule_async(self._on_qr_code(self.session_id, data_uri))
+                self._handle_raw_qr(data_qr)
             except Exception as exc:
                 logger.exception("[%s] Error procesando QR: %s", self.session_id, exc)
 
         if hasattr(client.event, "qr"):
             client.event.qr(on_qr)
-        elif hasattr(client, "qr"):
-            client.qr(on_qr)
+        if hasattr(client, "qr") and callable(getattr(client, "qr")):
+            try:
+                client.qr(on_qr)
+            except Exception:
+                pass
+
+        # Hook secundario QREv (respaldo si la versión de neonize emite códigos por QREv)
+        if QREv is not None:
+            @client.event(QREv)
+            def on_qr_ev(_client: Any, ev: Any) -> None:
+                try:
+                    codes = list(getattr(ev, "Codes", []) or [])
+                    if codes:
+                        self._handle_raw_qr(codes[-1])
+                except Exception as exc:
+                    logger.debug("[%s] Error leyendo QREv: %s", self.session_id, exc)
 
         # 2. Evento conectado
         @client.event(ConnectedEv)
         def on_connected(_client: Any, _ev: Any) -> None:
             self.qr_data_uri = None
+            self._last_qr_raw = None
             self.status = "connected"
             self.last_error = None
             self.retry_count = 0
@@ -253,6 +311,8 @@ class SessionWorker:
         def on_disconnected(_client: Any, _ev: Any) -> None:
             if self.stop_requested.is_set():
                 return
+            self.qr_data_uri = None
+            self._last_qr_raw = None
             self.status = "disconnected"
             self._bump_backoff()
             logger.warning("[%s] Desconectado de WhatsApp; watchdog reintentará automáticamente", self.session_id)
