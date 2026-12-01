@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: whatsapp-multisesion-remarketing
+    env: docker
+    plan: starter
+    region: oregon
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: DATA_DIR
+        value: /var/data
+      - key: APP_TIMEZONE
+        value: America/Bogota
+      - key: PYTHONUNBUFFERED
+        value: "1"
+    disk:
+      name: whatsapp-persistent-data
+      mountPath: /var/data
+      sizeGB: 5

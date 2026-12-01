@@ -1,0 +1,1055 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WA Suite 24/7 — Multisesión, Auto-Respuestas & Remarketing</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/app.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 antialiased h-screen overflow-hidden"
+      x-data="whatsappApp('{{ today_str }}')"
+      x-init="init()">
+
+    <!-- Notificaciones Toast -->
+    <div class="fixed top-4 right-4 z-50 space-y-2 max-w-sm w-full pointer-events-none">
+        <template x-for="toast in toasts" :key="toast.id">
+            <div class="pointer-events-auto px-4 py-3 rounded-xl border shadow-xl text-sm font-medium backdrop-blur-md transition"
+                 :class="{
+                    'bg-emerald-950/90 border-emerald-500/40 text-emerald-200': toast.type === 'success',
+                    'bg-rose-950/90 border-rose-500/40 text-rose-200': toast.type === 'error',
+                    'bg-slate-900/95 border-slate-700 text-slate-100': toast.type === 'info'
+                 }"
+                 x-text="toast.message">
+            </div>
+        </template>
+    </div>
+
+    <div class="flex h-screen overflow-hidden">
+        <!-- Sidebar Izquierdo: Sesiones Multisesión 100% Aisladas -->
+        <aside class="fixed inset-y-0 left-0 z-30 w-72 bg-slate-900 border-r border-slate-800 flex flex-col transform transition-transform lg:static lg:translate-x-0"
+               :class="mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'">
+            <div class="p-4 border-b border-slate-800 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                    <div class="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-bold text-lg">
+                        W
+                    </div>
+                    <div>
+                        <h1 class="font-bold text-sm tracking-tight text-white">WA Suite 24/7</h1>
+                        <p class="text-[11px] text-slate-400">Multisesión • TZ {{ timezone_name }}</p>
+                    </div>
+                </div>
+                <button class="lg:hidden text-slate-400 hover:text-white p-1" @click="mobileSidebarOpen = false">✕</button>
+            </div>
+
+            <div class="p-3">
+                <button @click="showNewSessionModal = true"
+                        class="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/40">
+                    <span>＋</span> Nueva Sesión WhatsApp
+                </button>
+            </div>
+
+            <div class="px-3 pb-2 flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                <span>Sesiones (<span x-text="sessions.length"></span>)</span>
+                <button @click="fetchSessions()" class="hover:text-slate-300" title="Refrescar">↻</button>
+            </div>
+
+            <div class="flex-1 overflow-y-auto px-2 space-y-1.5 pb-4">
+                <template x-if="sessions.length === 0">
+                    <div class="text-center py-10 px-4 text-xs text-slate-500">
+                        Aún no hay sesiones creadas.<br/>Crea una nueva para vincular WhatsApp vía QR.
+                    </div>
+                </template>
+
+                <template x-for="sess in sessions" :key="sess.id">
+                    <div @click="selectSession(sess.id)"
+                         class="group p-3 rounded-xl border cursor-pointer transition"
+                         :class="activeSessionId === sess.id
+                            ? 'bg-slate-800/90 border-emerald-500/50 shadow-sm'
+                            : 'bg-slate-900/60 border-slate-800/80 hover:bg-slate-800/50'">
+                        <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0">
+                                <div class="flex items-center gap-2">
+                                    <span class="w-2.5 h-2.5 rounded-full shrink-0" :class="statusDotClass(sess.status)"></span>
+                                    <p class="font-semibold text-sm text-slate-100 truncate" x-text="sess.name"></p>
+                                </div>
+                                <p class="text-xs text-slate-400 mt-0.5 truncate"
+                                   x-text="sess.phone_number ? '+' + sess.phone_number : sess.id"></p>
+                            </div>
+                            <span class="text-[10px] px-2 py-0.5 rounded-full border shrink-0 font-medium"
+                                  :class="statusBadgeClass(sess.status)"
+                                  x-text="statusLabel(sess.status)"></span>
+                        </div>
+
+                        <div class="mt-2.5 flex items-center gap-1.5 flex-wrap" @click.stop>
+                            <template x-if="sess.status === 'qr_ready'">
+                                <button @click="openQrModal(sess.id)"
+                                        class="text-[11px] px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 font-medium">
+                                    Ver QR
+                                </button>
+                            </template>
+                            <template x-if="sess.status === 'paused'">
+                                <button @click="resumeSession(sess.id)"
+                                        class="text-[11px] px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300">
+                                    Reanudar
+                                </button>
+                            </template>
+                            <template x-if="sess.status !== 'paused' && sess.status !== 'logged_out'">
+                                <button @click="pauseSession(sess.id)"
+                                        class="text-[11px] px-2 py-1 rounded-lg bg-slate-700/70 hover:bg-slate-700 text-slate-300">
+                                    Pausar
+                                </button>
+                            </template>
+                            <template x-if="sess.status === 'logged_out' || sess.status === 'error' || sess.status === 'disconnected'">
+                                <button @click="connectSession(sess.id)"
+                                        class="text-[11px] px-2 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300">
+                                    Conectar
+                                </button>
+                            </template>
+                            <button @click="deleteSession(sess)"
+                                    class="ml-auto text-[11px] px-2 py-1 rounded-lg text-rose-400 hover:bg-rose-500/15"
+                                    title="Eliminar sesión">
+                                🗑️
+                            </button>
+                        </div>
+                    </div>
+                </template>
+            </div>
+        </aside>
+
+        <!-- Backdrop móvil -->
+        <div x-show="mobileSidebarOpen" x-cloak @click="mobileSidebarOpen = false"
+             class="fixed inset-0 bg-black/60 z-20 lg:hidden"></div>
+
+        <!-- Contenido Principal Aislado por Sesión -->
+        <main class="flex-1 flex flex-col min-w-0 overflow-hidden">
+            <!-- Header Superior -->
+            <header class="h-16 bg-slate-900/90 border-b border-slate-800 px-4 flex items-center justify-between gap-3 shrink-0">
+                <div class="flex items-center gap-3 min-w-0">
+                    <button @click="mobileSidebarOpen = true"
+                            class="lg:hidden p-2 rounded-lg bg-slate-800 text-slate-200">☰</button>
+
+                    <template x-if="activeSession">
+                        <div class="flex items-center gap-3 min-w-0">
+                            <span class="w-3 h-3 rounded-full shrink-0" :class="statusDotClass(activeSession.status)"></span>
+                            <div class="min-w-0">
+                                <div class="flex items-center gap-2">
+                                    <h2 class="font-bold text-base text-white truncate" x-text="activeSession.name"></h2>
+                                    <span class="hidden sm:inline-flex text-[11px] px-2 py-0.5 rounded-full border"
+                                          :class="statusBadgeClass(activeSession.status)"
+                                          x-text="statusLabel(activeSession.status)"></span>
+                                </div>
+                                <p class="text-xs text-slate-400 truncate"
+                                   x-text="activeSession.phone_number ? 'WhatsApp +' + activeSession.phone_number : 'ID: ' + activeSession.id"></p>
+                            </div>
+                        </div>
+                    </template>
+                    <template x-if="!activeSession">
+                        <h2 class="font-semibold text-slate-400 text-sm">Selecciona o crea una sesión de WhatsApp</h2>
+                    </template>
+                </div>
+
+                <!-- Acciones rápidas de la sesión activa -->
+                <template x-if="activeSession">
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button @click="toggleSessionAutoReply(activeSession)"
+                                class="hidden md:flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border transition"
+                                :class="activeSession.auto_reply_enabled
+                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                    : 'bg-slate-800 border-slate-700 text-slate-400'">
+                            <span>🤖</span>
+                            <span x-text="activeSession.auto_reply_enabled ? 'Bot Activo' : 'Bot Pausado'"></span>
+                        </button>
+
+                        <template x-if="activeSession.status === 'qr_ready'">
+                            <button @click="openQrModal(activeSession.id)"
+                                    class="text-xs px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold">
+                                Escanear QR
+                            </button>
+                        </template>
+
+                        <template x-if="activeSession.status === 'connected'">
+                            <button @click="logoutSession(activeSession.id)"
+                                    class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 hover:text-rose-300 border border-slate-700 text-slate-300">
+                                Desvincular
+                            </button>
+                        </template>
+                    </div>
+                </template>
+            </header>
+
+            <!-- Barra de Navegación por Módulos -->
+            <template x-if="activeSession">
+                <div class="bg-slate-900/60 border-b border-slate-800 px-4 flex items-center gap-1 overflow-x-auto shrink-0">
+                    <button @click="activeTab = 'chat'; fetchChats()"
+                            class="px-4 py-3 text-sm font-medium border-b-2 transition whitespace-nowrap flex items-center gap-2"
+                            :class="activeTab === 'chat' ? 'border-emerald-500 text-emerald-400' : 'border-transparent text-slate-400 hover:text-slate-200'">
+                        <span>💬 Chat en Vivo</span>
+                        <span x-show="totalUnreadInSession > 0"
+                              class="text-[11px] px-1.5 py-0.5 rounded-full bg-emerald-500 text-slate-950 font-bold"
+                              x-text="totalUnreadInSession"></span>
+                    </button>
+
+                    <button @click="activeTab = 'auto_replies'; fetchRules()"
+                            class="px-4 py-3 text-sm font-medium border-b-2 transition whitespace-nowrap"
+                            :class="activeTab === 'auto_replies' ? 'border-emerald-500 text-emerald-400' : 'border-transparent text-slate-400 hover:text-slate-200'">
+                        🤖 Respuestas Automáticas (<span x-text="rules.length"></span>)
+                    </button>
+
+                    <button @click="activeTab = 'contacts'; fetchContactDays(); fetchContacts()"
+                            class="px-4 py-3 text-sm font-medium border-b-2 transition whitespace-nowrap"
+                            :class="activeTab === 'contacts' ? 'border-emerald-500 text-emerald-400' : 'border-transparent text-slate-400 hover:text-slate-200'">
+                        📅 Clientes por Día (<span x-text="contacts.length"></span>)
+                    </button>
+
+                    <button @click="activeTab = 'remarketing'; fetchContactDays(); fetchCampaigns(); previewRemarketing()"
+                            class="px-4 py-3 text-sm font-medium border-b-2 transition whitespace-nowrap"
+                            :class="activeTab === 'remarketing' ? 'border-emerald-500 text-emerald-400' : 'border-transparent text-slate-400 hover:text-slate-200'">
+                        📣 Remarketing (<span x-text="campaigns.length"></span>)
+                    </button>
+                </div>
+            </template>
+
+            <!-- Banner de error si la sesión reporta fallo -->
+            <template x-if="activeSession && activeSession.last_error">
+                <div class="bg-rose-950/70 border-b border-rose-500/30 px-4 py-2 text-xs text-rose-200 flex items-center justify-between gap-2">
+                    <span x-text="'⚠️ ' + activeSession.last_error"></span>
+                    <button @click="connectSession(activeSession.id)" class="underline font-semibold shrink-0">Reintentar</button>
+                </div>
+            </template>
+
+            <!-- Pantalla vacía cuando no hay sesión seleccionada -->
+            <template x-if="!activeSession">
+                <div class="flex-1 flex items-center justify-center p-8">
+                    <div class="max-w-md text-center space-y-4">
+                        <div class="w-16 h-16 mx-auto rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-3xl">
+                            📱
+                        </div>
+                        <h3 class="text-xl font-bold text-white">Plataforma Multisesión WhatsApp 24/7</h3>
+                        <p class="text-sm text-slate-400">
+                            Crea tu primera sesión para vincular un número mediante código QR, activar respuestas automáticas multimedia, registrar clientes por día y lanzar campañas de remarketing anti-baneo.
+                        </p>
+                        <button @click="showNewSessionModal = true"
+                                class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm">
+                            ＋ Crear Primera Sesión
+                        </button>
+                    </div>
+                </div>
+            </template>
+
+            <!-- ==================== TAB 1: CHAT EN VIVO ==================== -->
+            <section x-show="activeSession && activeTab === 'chat'" x-cloak class="flex-1 flex min-h-0 overflow-hidden">
+                <!-- Lista de Chats -->
+                <div class="w-full md:w-80 lg:w-96 border-r border-slate-800 bg-slate-900/40 flex flex-col shrink-0"
+                     :class="selectedChatId ? 'hidden md:flex' : 'flex'">
+                    <div class="p-3 border-b border-slate-800 flex items-center gap-2">
+                        <input type="text"
+                               x-model="chatSearch"
+                               @input.debounce.300ms="fetchChats()"
+                               placeholder="Buscar número o nombre..."
+                               class="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500" />
+                        <button @click="showNewChatModal = true"
+                                title="Nuevo mensaje manual"
+                                class="px-2.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">
+                            ＋
+                        </button>
+                    </div>
+
+                    <div class="flex-1 overflow-y-auto divide-y divide-slate-800/60">
+                        <template x-if="chats.length === 0">
+                            <div class="p-8 text-center text-xs text-slate-500">
+                                No hay conversaciones aún en esta sesión.<br/>Cuando un cliente escriba aparecerá aquí en tiempo real.
+                            </div>
+                        </template>
+
+                        <template x-for="chat in chats" :key="chat.id">
+                            <div @click="openChat(chat.id)"
+                                 class="p-3 flex items-center gap-3 cursor-pointer transition"
+                                 :class="selectedChatId === chat.id ? 'bg-slate-800/90' : 'hover:bg-slate-800/40'">
+                                <div class="w-10 h-10 rounded-full bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-300 font-bold text-sm shrink-0"
+                                     x-text="(chat.display_name || '?').slice(0,2).toUpperCase()"></div>
+                                <div class="min-w-0 flex-1">
+                                    <div class="flex items-center justify-between gap-2">
+                                        <p class="text-sm font-semibold text-slate-100 truncate" x-text="chat.display_name"></p>
+                                        <span class="text-[11px] text-slate-500 shrink-0" x-text="formatTime(chat.last_interaction_at)"></span>
+                                    </div>
+                                    <div class="flex items-center justify-between gap-2 mt-0.5">
+                                        <p class="text-xs text-slate-400 truncate" x-text="chat.last_message_preview || '+' + chat.phone"></p>
+                                        <span x-show="chat.unread_count > 0"
+                                              class="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-emerald-500 text-slate-950 shrink-0"
+                                              x-text="chat.unread_count"></span>
+                                    </div>
+                                </div>
+                            </div>
+                        </template>
+                    </div>
+                </div>
+
+                <!-- Vista de Conversación -->
+                <div class="flex-1 flex flex-col min-w-0 chat-wallpaper"
+                     :class="selectedChatId ? 'flex' : 'hidden md:flex'">
+                    <template x-if="!selectedChat">
+                        <div class="flex-1 flex items-center justify-center text-slate-500 text-sm p-6 text-center">
+                            Selecciona un chat de la izquierda para ver los mensajes en tiempo real y responder.
+                        </div>
+                    </template>
+
+                    <template x-if="selectedChat">
+                        <div class="flex-1 flex flex-col min-h-0">
+                            <!-- Header del chat -->
+                            <div class="px-4 py-3 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-3">
+                                <div class="flex items-center gap-3 min-w-0">
+                                    <button @click="selectedChatId = null" class="md:hidden text-slate-400 hover:text-white">←</button>
+                                    <div class="w-9 h-9 rounded-full bg-emerald-500/20 text-emerald-300 font-bold flex items-center justify-center text-xs shrink-0"
+                                         x-text="(selectedChat.display_name || '?').slice(0,2).toUpperCase()"></div>
+                                    <div class="min-w-0">
+                                        <p class="font-semibold text-sm text-white truncate" x-text="selectedChat.display_name"></p>
+                                        <p class="text-[11px] text-slate-400 truncate">
+                                            +<span x-text="selectedChat.phone"></span> • Primer contacto: <span x-text="selectedChat.first_contact_date"></span>
+                                        </p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Lista de mensajes -->
+                            <div id="chat-messages-scroll" class="flex-1 overflow-y-auto p-4 space-y-2.5">
+                                <template x-if="loadingMessages">
+                                    <div class="text-center text-xs text-slate-400 py-6">Cargando mensajes...</div>
+                                </template>
+
+                                <template x-for="m in messages" :key="m.id">
+                                    <div class="flex" :class="m.direction === 'outbound' ? 'justify-end' : 'justify-start'">
+                                        <div class="max-w-[82%] sm:max-w-[68%] rounded-2xl px-3.5 py-2 shadow-md text-sm space-y-1.5"
+                                             :class="m.direction === 'outbound' ? 'bubble-out text-slate-50' : 'bubble-in text-slate-100'">
+                                            <!-- Etiquetas de origen automático -->
+                                            <div x-show="m.is_auto_reply || m.is_remarketing" class="flex items-center gap-1.5">
+                                                <span x-show="m.is_auto_reply" class="text-[10px] px-1.5 py-0.5 rounded bg-black/25 text-emerald-200 font-medium">🤖 Auto-respuesta</span>
+                                                <span x-show="m.is_remarketing" class="text-[10px] px-1.5 py-0.5 rounded bg-black/25 text-amber-200 font-medium">📣 Remarketing</span>
+                                            </div>
+
+                                            <!-- Media Preview -->
+                                            <template x-if="m.media_url && (m.message_type === 'image' || m.message_type === 'sticker')">
+                                                <a :href="m.media_url" target="_blank" class="block">
+                                                    <img :src="m.media_url" :alt="m.media_filename || 'Imagen'"
+                                                         class="rounded-xl max-h-64 w-auto object-cover border border-white/10" />
+                                                </a>
+                                            </template>
+
+                                            <template x-if="m.media_url && m.message_type === 'video'">
+                                                <video :src="m.media_url" controls class="rounded-xl max-h-64 w-full bg-black"></video>
+                                            </template>
+
+                                            <template x-if="m.media_url && m.message_type === 'audio'">
+                                                <audio :src="m.media_url" controls class="w-60 max-w-full"></audio>
+                                            </template>
+
+                                            <template x-if="m.media_url && m.message_type === 'document'">
+                                                <a :href="m.media_url" target="_blank" :download="m.media_filename"
+                                                   class="flex items-center gap-2.5 p-2.5 rounded-xl bg-black/25 hover:bg-black/35 border border-white/10 transition">
+                                                    <span class="text-xl">📄</span>
+                                                    <div class="min-w-0 flex-1">
+                                                        <p class="text-xs font-medium truncate" x-text="m.media_filename || 'Documento'"></p>
+                                                        <p class="text-[10px] text-slate-300">Descargar archivo</p>
+                                                    </div>
+                                                </a>
+                                            </template>
+
+                                            <!-- Texto -->
+                                            <p x-show="m.content" class="whitespace-pre-wrap break-words leading-relaxed" x-text="m.content"></p>
+
+                                            <div class="text-[10px] text-right opacity-70" x-text="formatTime(m.timestamp)"></div>
+                                        </div>
+                                    </div>
+                                </template>
+                            </div>
+
+                            <!-- Barra de Composer -->
+                            <div class="p-3 bg-slate-900/95 border-t border-slate-800 space-y-2">
+                                <template x-if="composerFile">
+                                    <div class="flex items-center justify-between bg-slate-800 px-3 py-1.5 rounded-lg text-xs">
+                                        <span class="truncate text-emerald-300">📎 <span x-text="composerFile.name"></span></span>
+                                        <button @click="clearComposerFile()" class="text-slate-400 hover:text-rose-400 ml-2">✕</button>
+                                    </div>
+                                </template>
+
+                                <form @submit.prevent="sendChatMessage()" class="flex items-center gap-2">
+                                    <label class="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer transition" title="Adjuntar archivo">
+                                        📎
+                                        <input id="chat-file-input" type="file" class="hidden" @change="onComposerFileChange($event)" />
+                                    </label>
+                                    <input type="text"
+                                           x-model="composerText"
+                                           placeholder="Escribe un mensaje..."
+                                           class="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-emerald-500" />
+                                    <button type="submit"
+                                            :disabled="sendingMessage || (!composerText.trim() && !composerFile)"
+                                            class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-sm font-semibold transition">
+                                        <span x-text="sendingMessage ? '...' : 'Enviar'"></span>
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                    </template>
+                </div>
+            </section>
+
+            <!-- ==================== TAB 2: RESPUESTAS AUTOMÁTICAS ==================== -->
+            <section x-show="activeSession && activeTab === 'auto_replies'" x-cloak class="flex-1 overflow-y-auto p-4 sm:p-6">
+                <div class="max-w-5xl mx-auto space-y-5">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                            <h3 class="text-lg font-bold text-white">Respuestas Automáticas Inteligentes</h3>
+                            <p class="text-xs text-slate-400">
+                                Coincidencia insensible a mayúsculas y tildes, soporte multimedial y delay aleatorio con simulación "escribiendo...".
+                            </p>
+                        </div>
+                        <button @click="openNewRuleModal()"
+                                class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold">
+                            ＋ Nueva Regla
+                        </button>
+                    </div>
+
+                    <template x-if="rules.length === 0">
+                        <div class="p-10 rounded-2xl border border-dashed border-slate-800 text-center text-sm text-slate-500">
+                            No hay reglas configuradas en esta sesión. Crea una regla por palabras clave para automatizar respuestas.
+                        </div>
+                    </template>
+
+                    <div class="grid gap-4 md:grid-cols-2">
+                        <template x-for="rule in rules" :key="rule.id">
+                            <div class="p-4 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col justify-between gap-3"
+                                 :class="!rule.is_active && 'opacity-60'">
+                                <div class="space-y-3">
+                                    <div class="flex items-start justify-between gap-2">
+                                        <div>
+                                            <div class="flex items-center gap-2">
+                                                <h4 class="font-bold text-slate-100" x-text="rule.name"></h4>
+                                                <span class="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700"
+                                                      x-text="matchTypeLabel(rule.match_type)"></span>
+                                            </div>
+                                            <p class="text-[11px] text-slate-400 mt-0.5">
+                                                Delay escribiendo: <span class="text-emerald-400 font-medium" x-text="rule.delay_min_sec + 's – ' + rule.delay_max_sec + 's'"></span>
+                                                • Disparos: <span x-text="rule.trigger_count"></span>
+                                            </p>
+                                        </div>
+
+                                        <button @click="toggleRule(rule)"
+                                                class="px-2.5 py-1 rounded-full text-[11px] font-semibold border transition"
+                                                :class="rule.is_active
+                                                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40'
+                                                    : 'bg-slate-800 text-slate-400 border-slate-700'"
+                                                x-text="rule.is_active ? 'Activa' : 'Inactiva'"></button>
+                                    </div>
+
+                                    <!-- Keywords -->
+                                    <div class="flex flex-wrap gap-1.5">
+                                        <template x-for="kw in rule.keywords_list" :key="kw">
+                                            <span class="text-xs px-2 py-0.5 rounded-lg bg-sky-500/15 text-sky-300 border border-sky-500/25" x-text="kw"></span>
+                                        </template>
+                                    </div>
+
+                                    <!-- Texto respuesta -->
+                                    <p x-show="rule.response_text"
+                                       class="text-xs text-slate-300 bg-slate-950/70 border border-slate-800/80 rounded-xl p-3 whitespace-pre-wrap max-h-28 overflow-y-auto"
+                                       x-text="rule.response_text"></p>
+
+                                    <!-- Adjuntos -->
+                                    <div x-show="rule.attachments && rule.attachments.length > 0" class="flex flex-wrap gap-2">
+                                        <template x-for="att in rule.attachments" :key="att.id">
+                                            <a :href="att.media_url" target="_blank"
+                                               class="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">
+                                                <span x-text="att.media_kind === 'image' ? '🖼️' : att.media_kind === 'video' ? '🎥' : att.media_kind === 'audio' ? '🎵' : '📄'"></span>
+                                                <span class="truncate max-w-[160px]" x-text="att.original_filename"></span>
+                                            </a>
+                                        </template>
+                                    </div>
+                                </div>
+
+                                <div class="pt-3 border-t border-slate-800 flex items-center justify-end gap-2">
+                                    <button @click="openEditRuleModal(rule)"
+                                            class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200">
+                                        ✏️ Editar
+                                    </button>
+                                    <button @click="deleteRule(rule)"
+                                            class="text-xs px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300">
+                                        🗑️ Eliminar
+                                    </button>
+                                </div>
+                            </div>
+                        </template>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ==================== TAB 3: CLIENTES POR DÍA ==================== -->
+            <section x-show="activeSession && activeTab === 'contacts'" x-cloak class="flex-1 overflow-y-auto p-4 sm:p-6">
+                <div class="max-w-6xl mx-auto space-y-5">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                            <h3 class="text-lg font-bold text-white">Registro Automático de Clientes por Día</h3>
+                            <p class="text-xs text-slate-400">Cada número que escribe a esta sesión se registra automáticamente agrupado por fecha (YYYY-MM-DD).</p>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button @click="launchRemarketingFromSelectedDays()"
+                                    class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold">
+                                📣 Crear Remarketing con filtro actual
+                            </button>
+                            <button @click="exportContactsCsv()"
+                                    class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700">
+                                ⬇️ Exportar CSV
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Controles de filtro -->
+                    <div class="p-4 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
+                        <div class="flex flex-wrap items-center gap-3">
+                            <select x-model="contactBasis"
+                                    @change="selectedContactDates = []; fetchContactDays(); fetchContacts()"
+                                    class="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200">
+                                <option value="first_contact">Agrupar por fecha de Primer Contacto</option>
+                                <option value="any_activity">Agrupar por cualquier día con interacción</option>
+                            </select>
+
+                            <input type="text" x-model="contactSearch" @input.debounce.300ms="fetchContacts()"
+                                   placeholder="Buscar teléfono o nombre..."
+                                   class="flex-1 min-w-[200px] bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200" />
+
+                            <div class="flex items-center gap-2 text-xs">
+                                <span class="text-slate-400">Rango:</span>
+                                <input type="date" x-model="contactDateStart" @change="selectedContactDates = []; fetchContacts()"
+                                       class="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200" />
+                                <span class="text-slate-500">a</span>
+                                <input type="date" x-model="contactDateEnd" @change="selectedContactDates = []; fetchContacts()"
+                                       class="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200" />
+                            </div>
+
+                            <button @click="clearContactFilters()"
+                                    class="text-xs px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300">
+                                Limpiar
+                            </button>
+                        </div>
+
+                        <!-- Chips de días YYYY-MM-DD -->
+                        <div class="flex flex-wrap gap-2">
+                            <template x-if="contactDays.length === 0">
+                                <span class="text-xs text-slate-500">Sin días registrados todavía en esta sesión.</span>
+                            </template>
+                            <template x-for="day in contactDays" :key="day.date">
+                                <button @click="toggleContactDay(day.date)"
+                                        class="text-xs px-3 py-1.5 rounded-xl border transition flex items-center gap-2"
+                                        :class="selectedContactDates.includes(day.date)
+                                            ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300 font-semibold'
+                                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'">
+                                    <span x-text="day.date"></span>
+                                    <span class="px-1.5 py-0.5 rounded-md bg-slate-800 text-[10px]" x-text="day.count"></span>
+                                </button>
+                            </template>
+                        </div>
+                    </div>
+
+                    <!-- Tabla de clientes -->
+                    <div class="rounded-2xl bg-slate-900 border border-slate-800 overflow-x-auto">
+                        <table class="w-full text-left text-xs">
+                            <thead class="bg-slate-950/70 text-slate-400 uppercase text-[11px] border-b border-slate-800">
+                                <tr>
+                                    <th class="px-4 py-3">Teléfono</th>
+                                    <th class="px-4 py-3">Nombre Perfil</th>
+                                    <th class="px-4 py-3">Primer Contacto</th>
+                                    <th class="px-4 py-3">Última Interacción</th>
+                                    <th class="px-4 py-3 text-center">Mensajes</th>
+                                    <th class="px-4 py-3 text-right">Acción</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-800/70">
+                                <template x-if="contacts.length === 0">
+                                    <tr>
+                                        <td colspan="6" class="px-4 py-8 text-center text-slate-500">
+                                            No se encontraron clientes con los filtros actuales.
+                                        </td>
+                                    </tr>
+                                </template>
+                                <template x-for="c in contacts" :key="c.id">
+                                    <tr class="hover:bg-slate-800/40">
+                                        <td class="px-4 py-3 font-mono text-emerald-300" x-text="'+' + c.phone"></td>
+                                        <td class="px-4 py-3 text-slate-100 font-medium" x-text="c.profile_name || '—'"></td>
+                                        <td class="px-4 py-3 text-slate-300">
+                                            <span class="px-2 py-0.5 rounded bg-slate-800" x-text="c.first_contact_date"></span>
+                                        </td>
+                                        <td class="px-4 py-3 text-slate-400" x-text="formatDateTime(c.last_interaction_at)"></td>
+                                        <td class="px-4 py-3 text-center text-slate-300" x-text="c.message_count"></td>
+                                        <td class="px-4 py-3 text-right">
+                                            <button @click="openContactInChat(c.id)"
+                                                    class="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 font-medium">
+                                                Abrir Chat
+                                            </button>
+                                        </td>
+                                    </tr>
+                                </template>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ==================== TAB 4: REMARKETING ==================== -->
+            <section x-show="activeSession && activeTab === 'remarketing'" x-cloak class="flex-1 overflow-y-auto p-4 sm:p-6">
+                <div class="max-w-6xl mx-auto grid gap-6 lg:grid-cols-12">
+                    <!-- Constructor de Campaña -->
+                    <div class="lg:col-span-5 p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4 h-fit">
+                        <div>
+                            <h3 class="text-base font-bold text-white">Nueva Campaña de Remarketing</h3>
+                            <p class="text-xs text-slate-400">Cola asíncrona anti-baneo con delay aleatorio y control de pausa/reanudación.</p>
+                        </div>
+
+                        <div class="space-y-3 text-xs">
+                            <div>
+                                <label class="block text-slate-300 mb-1 font-medium">Nombre de la campaña</label>
+                                <input type="text" x-model="rmForm.name" placeholder="Ej: Promo Fin de Semana"
+                                       class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                            </div>
+
+                            <div class="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label class="block text-slate-300 mb-1 font-medium">Selección de días</label>
+                                    <select x-model="rmForm.date_filter_mode" @change="previewRemarketing()"
+                                            class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100">
+                                        <option value="single_day">Un día específico</option>
+                                        <option value="multiple_days">Varios días</option>
+                                        <option value="date_range">Rango de fechas</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label class="block text-slate-300 mb-1 font-medium">Criterio de fecha</label>
+                                    <select x-model="rmForm.date_basis" @change="previewRemarketing()"
+                                            class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100">
+                                        <option value="first_contact">Primer contacto</option>
+                                        <option value="any_activity">Cualquier interacción</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <!-- Un día -->
+                            <div x-show="rmForm.date_filter_mode === 'single_day'">
+                                <label class="block text-slate-300 mb-1 font-medium">Fecha (YYYY-MM-DD)</label>
+                                <input type="date" x-model="rmForm.single_date" @change="previewRemarketing()"
+                                       class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                            </div>
+
+                            <!-- Múltiples días -->
+                            <div x-show="rmForm.date_filter_mode === 'multiple_days'" class="space-y-1.5">
+                                <label class="block text-slate-300 font-medium">Selecciona los días captados</label>
+                                <div class="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto p-2 rounded-xl bg-slate-950 border border-slate-800">
+                                    <template x-if="contactDays.length === 0">
+                                        <span class="text-slate-500">No hay días con clientes todavía.</span>
+                                    </template>
+                                    <template x-for="day in contactDays" :key="day.date">
+                                        <button type="button" @click="toggleRmMultipleDate(day.date)"
+                                                class="px-2.5 py-1 rounded-lg border text-[11px] transition"
+                                                :class="rmForm.multiple_dates.includes(day.date)
+                                                    ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300 font-semibold'
+                                                    : 'bg-slate-900 border-slate-800 text-slate-400'">
+                                            <span x-text="day.date + ' (' + day.count + ')'"></span>
+                                        </button>
+                                    </template>
+                                </div>
+                            </div>
+
+                            <!-- Rango de fechas -->
+                            <div x-show="rmForm.date_filter_mode === 'date_range'" class="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label class="block text-slate-300 mb-1 font-medium">Desde</label>
+                                    <input type="date" x-model="rmForm.date_range_start" @change="previewRemarketing()"
+                                           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                                </div>
+                                <div>
+                                    <label class="block text-slate-300 mb-1 font-medium">Hasta</label>
+                                    <input type="date" x-model="rmForm.date_range_end" @change="previewRemarketing()"
+                                           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                                </div>
+                            </div>
+
+                            <!-- Preview de destinatarios -->
+                            <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">
+                                <span class="text-slate-400">Clientes destinatarios:</span>
+                                <span class="text-sm font-bold"
+                                      :class="rmPreviewCount > 0 ? 'text-emerald-400' : 'text-amber-400'"
+                                      x-text="rmPreviewLoading ? '...' : rmPreviewCount + ' cliente(s)'"></span>
+                            </div>
+
+                            <div>
+                                <label class="block text-slate-300 mb-1 font-medium">Mensaje de Remarketing</label>
+                                <textarea x-model="rmForm.message_text" rows="4"
+                                          placeholder="Hola 👋 tenemos una promoción especial para ti..."
+                                          class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100"></textarea>
+                            </div>
+
+                            <div>
+                                <label class="block text-slate-300 mb-1 font-medium">Archivo multimedia opcional (Imagen, Video, Audio, PDF)</label>
+                                <input id="rm-file-input" type="file" @change="onRmFileChange($event)"
+                                       class="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700" />
+                            </div>
+
+                            <div class="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label class="block text-slate-300 mb-1 font-medium">Delay mínimo (seg)</label>
+                                    <input type="number" min="1" step="1" x-model.number="rmForm.delay_min_sec"
+                                           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                                </div>
+                                <div>
+                                    <label class="block text-slate-300 mb-1 font-medium">Delay máximo (seg)</label>
+                                    <input type="number" min="1" step="1" x-model.number="rmForm.delay_max_sec"
+                                           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                                </div>
+                            </div>
+
+                            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+                                <input type="checkbox" x-model="rmForm.auto_start" class="rounded bg-slate-950 border-slate-700 text-emerald-500" />
+                                <span>Iniciar cola de envío automáticamente</span>
+                            </label>
+
+                            <button @click="createCampaign()"
+                                    :disabled="creatingCampaign"
+                                    class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold text-sm transition">
+                                <span x-text="creatingCampaign ? 'Creando...' : '🚀 Crear Campaña'"></span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Historial y Control en Vivo -->
+                    <div class="lg:col-span-7 space-y-4">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-base font-bold text-white">Historial y Control de Campañas</h3>
+                            <button @click="fetchCampaigns()" class="text-xs text-slate-400 hover:text-white">↻ Refrescar</button>
+                        </div>
+
+                        <template x-if="campaigns.length === 0">
+                            <div class="p-10 rounded-2xl border border-dashed border-slate-800 text-center text-xs text-slate-500">
+                                Aún no has creado campañas de remarketing en esta sesión.
+                            </div>
+                        </template>
+
+                        <template x-for="camp in campaigns" :key="camp.id">
+                            <div class="p-4 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
+                                <div class="flex items-start justify-between gap-2">
+                                    <div>
+                                        <div class="flex items-center gap-2 flex-wrap">
+                                            <h4 class="font-bold text-sm text-white" x-text="camp.name"></h4>
+                                            <span class="text-[10px] px-2 py-0.5 rounded-full border font-semibold"
+                                                  :class="statusBadgeClass(camp.status)"
+                                                  x-text="statusLabel(camp.status)"></span>
+                                        </div>
+                                        <p class="text-[11px] text-slate-400 mt-0.5">
+                                            Creada: <span x-text="formatDateTime(camp.created_at)"></span>
+                                            • Delay: <span x-text="camp.delay_min_sec + 's–' + camp.delay_max_sec + 's'"></span>
+                                        </p>
+                                    </div>
+                                    <div class="text-right text-xs shrink-0">
+                                        <span class="text-emerald-400 font-bold" x-text="camp.sent_count"></span>
+                                        <span class="text-slate-500">/</span>
+                                        <span class="text-slate-200 font-semibold" x-text="camp.total_recipients"></span>
+                                        <span x-show="camp.failed_count > 0" class="ml-1 text-rose-400" x-text="'(' + camp.failed_count + ' fallos)'"></span>
+                                    </div>
+                                </div>
+
+                                <!-- Barra de progreso -->
+                                <div class="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                                    <div class="h-full bg-emerald-500 transition-all duration-500"
+                                         :style="'width:' + camp.progress_pct + '%'"></div>
+                                </div>
+
+                                <!-- Fechas incluidas -->
+                                <div class="flex flex-wrap gap-1.5 items-center text-[11px]">
+                                    <span class="text-slate-500">Fechas:</span>
+                                    <template x-for="d in camp.target_dates" :key="d">
+                                        <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300" x-text="d"></span>
+                                    </template>
+                                </div>
+
+                                <!-- Contenido -->
+                                <div class="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80 text-xs text-slate-300 space-y-1">
+                                    <p x-show="camp.message_text" class="whitespace-pre-wrap line-clamp-3" x-text="camp.message_text"></p>
+                                    <a x-show="camp.media_url" :href="camp.media_url" target="_blank"
+                                       class="inline-flex items-center gap-1 text-emerald-400 hover:underline">
+                                        📎 <span x-text="camp.media_filename || 'Adjunto'"></span>
+                                    </a>
+                                </div>
+
+                                <!-- Acciones -->
+                                <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                                    <div class="flex items-center gap-2">
+                                        <template x-if="camp.status === 'pending' || camp.status === 'paused'">
+                                            <button @click="campaignAction(camp.id, camp.status === 'paused' ? 'resume' : 'start')"
+                                                    class="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium">
+                                                ▶️ <span x-text="camp.status === 'paused' ? 'Reanudar' : 'Iniciar'"></span>
+                                            </button>
+                                        </template>
+                                        <template x-if="camp.status === 'running'">
+                                            <button @click="campaignAction(camp.id, 'pause')"
+                                                    class="text-xs px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 font-medium">
+                                                ⏸️ Pausar
+                                            </button>
+                                        </template>
+                                        <template x-if="camp.status === 'running' || camp.status === 'paused' || camp.status === 'pending'">
+                                            <button @click="campaignAction(camp.id, 'cancel')"
+                                                    class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300">
+                                                ⏹️ Cancelar
+                                            </button>
+                                        </template>
+                                    </div>
+                                    <div class="flex items-center gap-2">
+                                        <button @click="fetchCampaignLogs(camp.id)"
+                                                class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200">
+                                            📋 Historial detallado
+                                        </button>
+                                        <button @click="deleteCampaign(camp)"
+                                                class="text-xs px-2.5 py-1.5 rounded-lg text-rose-400 hover:bg-rose-500/15">
+                                            🗑️
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </template>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- ==================== MODAL: NUEVA SESIÓN ==================== -->
+    <div x-show="showNewSessionModal" x-cloak class="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div @click.away="showNewSessionModal = false" class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4 shadow-2xl">
+            <h3 class="text-lg font-bold text-white">Crear Nueva Sesión de WhatsApp</h3>
+            <div class="space-y-3 text-sm">
+                <div>
+                    <label class="block text-xs text-slate-400 mb-1">Nombre identificador (ej. Ventas Principal, Soporte)</label>
+                    <input type="text" x-model="newSessionName" @keydown.enter="createSession()"
+                           placeholder="Ej: Línea Ventas 1"
+                           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-100 focus:outline-none focus:border-emerald-500" />
+                </div>
+                <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input type="checkbox" x-model="newSessionAutoConnect" class="rounded bg-slate-950 border-slate-700 text-emerald-500" />
+                    <span>Generar código QR inmediatamente al crear</span>
+                </label>
+            </div>
+            <div class="flex justify-end gap-2 pt-2">
+                <button @click="showNewSessionModal = false" class="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-sm">Cancelar</button>
+                <button @click="createSession()" :disabled="creatingSession"
+                        class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm">
+                    <span x-text="creatingSession ? 'Creando...' : 'Crear Sesión'"></span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== MODAL: CÓDIGO QR EN TIEMPO REAL ==================== -->
+    <div x-show="showQrModal" x-cloak class="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+        <div @click.away="showQrModal = false" class="w-full max-w-sm rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center space-y-4 shadow-2xl">
+            <div class="flex items-center justify-between">
+                <h3 class="font-bold text-base text-white" x-text="qrModalSession ? 'Vincular: ' + qrModalSession.name : 'Vincular WhatsApp'"></h3>
+                <button @click="showQrModal = false" class="text-slate-400 hover:text-white">✕</button>
+            </div>
+
+            <div class="bg-white rounded-2xl p-4 flex items-center justify-center min-h-[260px]">
+                <template x-if="qrModalSession && qrModalSession.qr_data_uri">
+                    <img :src="qrModalSession.qr_data_uri" alt="Código QR WhatsApp" class="w-60 h-60 object-contain" />
+                </template>
+                <template x-if="!qrModalSession || !qrModalSession.qr_data_uri">
+                    <div class="text-slate-600 text-xs space-y-2">
+                        <div class="w-8 h-8 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
+                        <p x-text="qrModalSession && qrModalSession.status === 'connected' ? '¡Ya está conectada!' : 'Generando código QR en tiempo real...'"></p>
+                    </div>
+                </template>
+            </div>
+
+            <p class="text-xs text-slate-400">
+                Abre WhatsApp en tu teléfono → <strong>Dispositivos vinculados</strong> → <strong>Vincular un dispositivo</strong> y escanea este QR.
+            </p>
+        </div>
+    </div>
+
+    <!-- ==================== MODAL: NUEVO CHAT MANUAL ==================== -->
+    <div x-show="showNewChatModal" x-cloak class="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div @click.away="showNewChatModal = false" class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4 shadow-2xl">
+            <h3 class="text-base font-bold text-white">Enviar Mensaje a un Número Nuevo</h3>
+            <div class="space-y-3 text-xs">
+                <div>
+                    <label class="block text-slate-400 mb-1">Teléfono con código de país (sin + ni espacios)</label>
+                    <input type="text" x-model="newChatPhone" placeholder="Ej: 573001234567"
+                           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                </div>
+                <div>
+                    <label class="block text-slate-400 mb-1">Mensaje</label>
+                    <textarea x-model="newChatText" rows="3" placeholder="Escribe tu mensaje..."
+                              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100"></textarea>
+                </div>
+            </div>
+            <div class="flex justify-end gap-2">
+                <button @click="showNewChatModal = false" class="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs">Cancelar</button>
+                <button @click="sendNewChat()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs">Enviar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== MODAL: CREAR / EDITAR REGLA AUTO-RESPUESTA ==================== -->
+    <div x-show="showRuleModal" x-cloak class="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+        <div @click.away="showRuleModal = false" class="w-full max-w-xl rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4 shadow-2xl my-8">
+            <div class="flex items-center justify-between">
+                <h3 class="text-base font-bold text-white" x-text="editingRuleId ? 'Editar Regla de Auto-Respuesta' : 'Nueva Regla de Auto-Respuesta'"></h3>
+                <button @click="showRuleModal = false" class="text-slate-400 hover:text-white">✕</button>
+            </div>
+
+            <div class="space-y-3 text-xs">
+                <div class="grid sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-slate-300 mb-1 font-medium">Nombre de la regla</label>
+                        <input type="text" x-model="ruleForm.name" placeholder="Ej: Enviar Catálogo"
+                               class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                    </div>
+                    <div>
+                        <label class="block text-slate-300 mb-1 font-medium">Tipo de coincidencia</label>
+                        <select x-model="ruleForm.match_type"
+                                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100">
+                            <option value="contains">Contiene palabra clave</option>
+                            <option value="exact">Coincidencia exacta</option>
+                            <option value="starts_with">Empieza con</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <label class="block text-slate-300 mb-1 font-medium">Palabras clave (separadas por coma — ignora mayúsculas y tildes)</label>
+                    <input type="text" x-model="ruleForm.keywords" placeholder="Ej: precio, catalogo, informacion, cuanto cuesta"
+                           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                </div>
+
+                <div>
+                    <label class="block text-slate-300 mb-1 font-medium">Texto de respuesta</label>
+                    <textarea x-model="ruleForm.response_text" rows="4"
+                              placeholder="¡Hola! Aquí tienes nuestro catálogo actualizado..."
+                              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100"></textarea>
+                </div>
+
+                <div class="grid grid-cols-3 gap-2">
+                    <div>
+                        <label class="block text-slate-300 mb-1 font-medium">Delay mín. (s)</label>
+                        <input type="number" min="0" step="0.5" x-model.number="ruleForm.delay_min_sec"
+                               class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                    </div>
+                    <div>
+                        <label class="block text-slate-300 mb-1 font-medium">Delay máx. (s)</label>
+                        <input type="number" min="0" step="0.5" x-model.number="ruleForm.delay_max_sec"
+                               class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                    </div>
+                    <div>
+                        <label class="block text-slate-300 mb-1 font-medium">Prioridad</label>
+                        <input type="number" step="1" x-model.number="ruleForm.priority"
+                               class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-100" />
+                    </div>
+                </div>
+
+                <!-- Adjuntos actuales (en edición) -->
+                <div x-show="editingRuleId && ruleForm.existing_attachments.length > 0" class="space-y-1.5">
+                    <label class="block text-slate-300 font-medium">Archivos adjuntos actuales</label>
+                    <div class="space-y-1.5 p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                        <template x-for="att in ruleForm.existing_attachments" :key="att.id">
+                            <div class="flex items-center justify-between gap-2 py-1">
+                                <span class="truncate"
+                                      :class="ruleForm.remove_attachment_ids.includes(att.id) ? 'line-through text-rose-400' : 'text-slate-200'"
+                                      x-text="'📎 ' + att.original_filename"></span>
+                                <button type="button"
+                                        x-show="!ruleForm.remove_attachment_ids.includes(att.id)"
+                                        @click="markAttachmentRemoved(att.id)"
+                                        class="text-rose-400 hover:underline shrink-0">Eliminar</button>
+                                <button type="button"
+                                        x-show="ruleForm.remove_attachment_ids.includes(att.id)"
+                                        @click="undoAttachmentRemoved(att.id)"
+                                        class="text-emerald-400 hover:underline shrink-0">Restaurar</button>
+                            </div>
+                        </template>
+                    </div>
+                    <label class="flex items-center gap-2 text-slate-400 cursor-pointer">
+                        <input type="checkbox" x-model="ruleForm.replace_all_attachments" class="rounded bg-slate-950 border-slate-700" />
+                        <span>Reemplazar todos los adjuntos anteriores por los nuevos seleccionados</span>
+                    </label>
+                </div>
+
+                <!-- Nuevos adjuntos -->
+                <div>
+                    <label class="block text-slate-300 mb-1 font-medium">Agregar archivos multimedia (JPG/PNG, MP4, MP3/OGG, PDF, DOCX...)</label>
+                    <input id="rule-files-input" type="file" multiple @change="onRuleFilesChange($event)"
+                           class="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700" />
+                    <p x-show="ruleForm.new_files.length > 0" class="text-[11px] text-emerald-400 mt-1"
+                       x-text="ruleForm.new_files.length + ' archivo(s) seleccionado(s)'"></p>
+                </div>
+
+                <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input type="checkbox" x-model="ruleForm.is_active" class="rounded bg-slate-950 border-slate-700 text-emerald-500" />
+                    <span>Regla activa</span>
+                </label>
+            </div>
+
+            <div class="flex justify-end gap-2 pt-2">
+                <button @click="showRuleModal = false" class="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs">Cancelar</button>
+                <button @click="saveRule()" :disabled="savingRule"
+                        class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs">
+                    <span x-text="savingRule ? 'Guardando...' : 'Guardar Regla'"></span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== MODAL: LOGS DE CAMPAÑA REMARKETING ==================== -->
+    <div x-show="showLogsModal" x-cloak class="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+        <div @click.away="showLogsModal = false" class="w-full max-w-2xl max-h-[85vh] rounded-2xl bg-slate-900 border border-slate-800 flex flex-col shadow-2xl">
+            <div class="p-4 border-b border-slate-800 flex items-center justify-between">
+                <div>
+                    <h3 class="font-bold text-sm text-white" x-text="logsCampaign ? 'Detalle: ' + logsCampaign.name : 'Logs'"></h3>
+                    <p class="text-[11px] text-slate-400" x-show="logsCampaign">
+                        Enviados: <span class="text-emerald-400" x-text="logsCampaign?.sent_count"></span> •
+                        Fallidos: <span class="text-rose-400" x-text="logsCampaign?.failed_count"></span> •
+                        Pendientes: <span class="text-amber-300" x-text="logsCampaign?.pending_count"></span>
+                    </p>
+                </div>
+                <button @click="showLogsModal = false" class="text-slate-400 hover:text-white">✕</button>
+            </div>
+
+            <div class="flex-1 overflow-y-auto">
+                <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-950 text-slate-400 sticky top-0">
+                        <tr>
+                            <th class="px-4 py-2.5">Teléfono</th>
+                            <th class="px-4 py-2.5">Nombre</th>
+                            <th class="px-4 py-2.5">Estado</th>
+                            <th class="px-4 py-2.5">Fecha/Hora</th>
+                            <th class="px-4 py-2.5">Detalle</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-800">
+                        <template x-for="lg in campaignLogs" :key="lg.id">
+                            <tr>
+                                <td class="px-4 py-2 font-mono text-slate-200" x-text="'+' + lg.phone"></td>
+                                <td class="px-4 py-2 text-slate-300" x-text="lg.profile_name || '—'"></td>
+                                <td class="px-4 py-2">
+                                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                                          :class="{
+                                            'bg-emerald-500/20 text-emerald-300': lg.status === 'sent',
+                                            'bg-rose-500/20 text-rose-300': lg.status === 'failed',
+                                            'bg-amber-500/20 text-amber-300': lg.status === 'pending',
+                                            'bg-slate-700 text-slate-300': lg.status === 'skipped'
+                                          }"
+                                          x-text="lg.status"></span>
+                                </td>
+                                <td class="px-4 py-2 text-slate-400" x-text="formatDateTime(lg.sent_at)"></td>
+                                <td class="px-4 py-2 text-rose-300 truncate max-w-[200px]" x-text="lg.error_message || '—'"></td>
+                            </tr>
+                        </template>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

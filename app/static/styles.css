@@ -1,0 +1,38 @@
+/* Custom polish & WhatsApp-inspired dark UI utilities */
+[x-cloak] {
+    display: none !important;
+}
+
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.25);
+    border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.45);
+}
+
+.chat-wallpaper {
+    background-color: #0b141a;
+    background-image: radial-gradient(rgba(16, 185, 129, 0.06) 1px, transparent 1px);
+    background-size: 22px 22px;
+}
+
+.bubble-in {
+    background-color: #1f2c34;
+    border-top-left-radius: 4px;
+}
+
+.bubble-out {
+    background-color: #005c4b;
+    border-top-right-radius: 4px;
+}

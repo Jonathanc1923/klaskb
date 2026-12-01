@@ -1,0 +1,484 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from app.config import settings
+from app.services.media_service import detect_media_kind, save_raw_bytes
+from app.whatsapp_manager.utils import clean_phone, extract_message_details, qr_bytes_to_data_uri
+
+logger = logging.getLogger(__name__)
+
+# Importación defensiva de neonize para tolerar diferencias entre versiones y entornos locales
+NEONIZE_AVAILABLE = False
+NEONIZE_IMPORT_ERROR: str | None = None
+
+try:
+    from neonize.client import NewClient
+    from neonize.events import (
+        ConnectedEv,
+        DisconnectedEv,
+        LoggedOutEv,
+        MessageEv,
+        PairStatusEv,
+    )
+
+    try:
+        from neonize.utils.jid import build_jid
+    except ImportError:
+        from neonize.utils import build_jid  # type: ignore
+
+    try:
+        from neonize.utils.enum import ChatPresence, ChatPresenceMedia
+    except ImportError:
+        try:
+            from neonize.types import ChatPresence, ChatPresenceMedia  # type: ignore
+        except ImportError:
+            ChatPresence = None  # type: ignore
+            ChatPresenceMedia = None  # type: ignore
+
+    NEONIZE_AVAILABLE = True
+except Exception as exc:  # pragma: no cover
+    NEONIZE_IMPORT_ERROR = str(exc)
+    NewClient = None  # type: ignore
+    ConnectedEv = DisconnectedEv = LoggedOutEv = MessageEv = PairStatusEv = None  # type: ignore
+    build_jid = None  # type: ignore
+    ChatPresence = ChatPresenceMedia = None  # type: ignore
+    logger.warning("neonize no está disponible en este entorno: %s", exc)
+
+
+def _resolve_enum_attr(enum_cls: Any, *candidates: str) -> Any:
+    if enum_cls is None:
+        return None
+    for name in candidates:
+        if hasattr(enum_cls, name):
+            return getattr(enum_cls, name)
+    return None
+
+
+class SessionWorker:
+    """
+    Worker aislado 1:1 para una sesión de WhatsApp sobre neonize (whatsmeow).
+    Corre su cliente bloqueante en un hilo daemon dedicado y puentea todos los eventos
+    hacia el event loop principal de FastAPI.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        loop: asyncio.AbstractEventLoop,
+        on_status_change: Callable[[str, str, str | None, str | None], Awaitable[None]],
+        on_qr_code: Callable[[str, str], Awaitable[None]],
+        on_incoming_message: Callable[[str, dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        self.session_id = session_id
+        self.loop = loop
+        self._on_status_change = on_status_change
+        self._on_qr_code = on_qr_code
+        self._on_incoming_message = on_incoming_message
+
+        self.db_path: Path = settings.session_db_path(session_id)
+        self.client: Any = None
+        self.thread: threading.Thread | None = None
+        self.stop_requested = threading.Event()
+        self._send_lock = asyncio.Lock()
+
+        self.status: str = "disconnected"
+        self.phone_number: str | None = None
+        self.qr_data_uri: str | None = None
+        self.last_error: str | None = None
+        self.retry_count: int = 0
+        self.next_retry_at: float = 0.0
+
+    def is_alive(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def is_connected(self) -> bool:
+        return self.status == "connected" and self.client is not None
+
+    def _schedule_async(self, coro: Awaitable[Any]) -> None:
+        if self.loop.is_closed():
+            return
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+        def _log_exc(fut):
+            try:
+                fut.result()
+            except Exception:
+                logger.exception("[%s] Error en callback asíncrono", self.session_id)
+
+        future.add_done_callback(_log_exc)
+
+    def start(self) -> None:
+        if self.is_alive():
+            return
+
+        if not NEONIZE_AVAILABLE:
+            self.status = "error"
+            self.last_error = (
+                f"Motor neonize no disponible en este entorno ({NEONIZE_IMPORT_ERROR}). "
+                "Despliega con el Dockerfile incluido o instala neonize + libmagic + ffmpeg."
+            )
+            self._schedule_async(self._on_status_change(self.session_id, "error", None, self.last_error))
+            return
+
+        self.stop_requested.clear()
+        self.status = "connecting"
+        self.last_error = None
+        self._schedule_async(self._on_status_change(self.session_id, "connecting", self.phone_number, None))
+
+        self.thread = threading.Thread(
+            target=self._run_loop,
+            name=f"wa-session-{self.session_id}",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def stop(self, mark_paused: bool = False) -> None:
+        self.stop_requested.set()
+        self.qr_data_uri = None
+        if self.client is not None:
+            try:
+                self.client.disconnect()
+            except Exception as exc:
+                logger.debug("[%s] Error al desconectar cliente: %s", self.session_id, exc)
+        self.status = "paused" if mark_paused else "disconnected"
+
+    def logout(self) -> None:
+        self.stop_requested.set()
+        self.qr_data_uri = None
+        if self.client is not None:
+            try:
+                self.client.logout()
+            except Exception as exc:
+                logger.warning("[%s] Error en logout remoto (se limpiará local): %s", self.session_id, exc)
+                try:
+                    self.client.disconnect()
+                except Exception:
+                    pass
+        # Eliminar credenciales locales de neonize para forzar nuevo QR si se reconecta
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            p.unlink(missing_ok=True)
+        self.status = "logged_out"
+        self.phone_number = None
+
+    def _run_loop(self) -> None:
+        """Punto de entrada en hilo dedicado para la conexión neonize."""
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            client = NewClient(str(self.db_path))
+            self.client = client
+            self._register_handlers(client)
+            logger.info("[%s] Iniciando cliente neonize en %s", self.session_id, self.db_path)
+            client.connect()
+        except Exception as exc:
+            if not self.stop_requested.is_set():
+                logger.exception("[%s] Error en hilo neonize: %s", self.session_id, exc)
+                self.status = "error"
+                self.last_error = str(exc)
+                self._bump_backoff()
+                self._schedule_async(
+                    self._on_status_change(self.session_id, "error", self.phone_number, str(exc))
+                )
+        finally:
+            if not self.stop_requested.is_set() and self.status not in ("logged_out", "paused", "error"):
+                self.status = "disconnected"
+                self._bump_backoff()
+                self._schedule_async(
+                    self._on_status_change(self.session_id, "disconnected", self.phone_number, self.last_error)
+                )
+
+    def _bump_backoff(self) -> None:
+        self.retry_count += 1
+        delay = min(5 * (2 ** min(self.retry_count - 1, 4)), 60)
+        self.next_retry_at = time.monotonic() + delay
+
+    def _register_handlers(self, client: Any) -> None:
+        # 1. Callback de QR
+        def on_qr(_client: Any, data_qr: bytes) -> None:
+            if self.stop_requested.is_set():
+                return
+            try:
+                data_uri = qr_bytes_to_data_uri(data_qr)
+                self.qr_data_uri = data_uri
+                self.status = "qr_ready"
+                self.last_error = None
+                logger.info("[%s] Nuevo código QR generado", self.session_id)
+                self._schedule_async(self._on_qr_code(self.session_id, data_uri))
+            except Exception as exc:
+                logger.exception("[%s] Error procesando QR: %s", self.session_id, exc)
+
+        if hasattr(client.event, "qr"):
+            client.event.qr(on_qr)
+        elif hasattr(client, "qr"):
+            client.qr(on_qr)
+
+        # 2. Evento conectado
+        @client.event(ConnectedEv)
+        def on_connected(_client: Any, _ev: Any) -> None:
+            self.qr_data_uri = None
+            self.status = "connected"
+            self.last_error = None
+            self.retry_count = 0
+            self.next_retry_at = 0.0
+            phone = self._extract_own_phone(_client)
+            if phone:
+                self.phone_number = phone
+            logger.info("[%s] Sesión WhatsApp conectada (teléfono=%s)", self.session_id, self.phone_number)
+            self._schedule_async(self._on_status_change(self.session_id, "connected", self.phone_number, None))
+
+        # 3. Evento PairStatus (captura número inmediatamente al escanear QR)
+        @client.event(PairStatusEv)
+        def on_pair(_client: Any, ev: Any) -> None:
+            try:
+                user = getattr(getattr(ev, "ID", None), "User", None)
+                if user:
+                    self.phone_number = clean_phone(str(user))
+                    logger.info("[%s] Dispositivo vinculado: %s", self.session_id, self.phone_number)
+                    self._schedule_async(
+                        self._on_status_change(self.session_id, self.status, self.phone_number, None)
+                    )
+            except Exception:
+                logger.debug("[%s] No se pudo leer PairStatusEv", self.session_id)
+
+        # 4. Evento desconectado
+        @client.event(DisconnectedEv)
+        def on_disconnected(_client: Any, _ev: Any) -> None:
+            if self.stop_requested.is_set():
+                return
+            self.status = "disconnected"
+            self._bump_backoff()
+            logger.warning("[%s] Desconectado de WhatsApp; watchdog reintentará automáticamente", self.session_id)
+            self._schedule_async(
+                self._on_status_change(self.session_id, "disconnected", self.phone_number, None)
+            )
+
+        # 5. Evento sesión cerrada desde el teléfono
+        @client.event(LoggedOutEv)
+        def on_logged_out(_client: Any, _ev: Any) -> None:
+            self.stop_requested.set()
+            self.qr_data_uri = None
+            self.status = "logged_out"
+            logger.warning("[%s] Sesión cerrada desde el dispositivo (LoggedOutEv)", self.session_id)
+            self._schedule_async(
+                self._on_status_change(
+                    self.session_id,
+                    "logged_out",
+                    self.phone_number,
+                    "Sesión cerrada desde WhatsApp. Reconecta para generar un nuevo QR.",
+                )
+            )
+
+        # 6. Evento de mensaje entrante / sincronizado
+        @client.event(MessageEv)
+        def on_message(_client: Any, ev: Any) -> None:
+            try:
+                payload = self._parse_message_event(_client, ev)
+                if payload is not None:
+                    self._schedule_async(self._on_incoming_message(self.session_id, payload))
+            except Exception:
+                logger.exception("[%s] Error procesando MessageEv", self.session_id)
+
+    def _extract_own_phone(self, client: Any) -> str | None:
+        try:
+            me = client.get_me()
+            if me is None:
+                return None
+            jid = getattr(me, "JID", None) or getattr(me, "jid", None)
+            user = getattr(jid, "User", None) if jid is not None else None
+            if user:
+                return clean_phone(str(user))
+        except Exception:
+            pass
+        return None
+
+    def _parse_message_event(self, client: Any, ev: Any) -> dict[str, Any] | None:
+        info = getattr(ev, "Info", None)
+        if info is None:
+            return None
+
+        source = getattr(info, "MessageSource", None)
+        if source is None:
+            return None
+
+        chat_jid_obj = getattr(source, "Chat", None)
+        sender_jid_obj = getattr(source, "Sender", None)
+
+        chat_server = str(getattr(chat_jid_obj, "Server", "") or "")
+        chat_user = str(getattr(chat_jid_obj, "User", "") or "")
+        is_group = bool(getattr(source, "IsGroup", False)) or chat_server == "g.us"
+
+        # Ignorar grupos, estados (status@broadcast) y canales/newsletters para mantener CRM limpio
+        if is_group or chat_user == "status" or chat_server in ("broadcast", "newsletter"):
+            return None
+
+        is_from_me = bool(getattr(source, "IsFromMe", False))
+        wa_message_id = str(getattr(info, "ID", "") or "")
+        push_name = str(getattr(info, "PushName", "") or "").strip() or None
+
+        # Para chats privados, el chat JID identifica siempre al cliente
+        target_user = chat_user or str(getattr(sender_jid_obj, "User", "") or "")
+        phone = clean_phone(target_user)
+        if not phone:
+            return None
+
+        jid_str = f"{phone}@{chat_server or 's.whatsapp.net'}"
+        details = extract_message_details(getattr(ev, "Message", None))
+
+        # Ignorar eventos de protocolo vacíos (receipts, reacciones vacías, key distribution)
+        if not details["text"] and not details["has_media"]:
+            return None
+
+        media_rel_path: str | None = None
+        media_filename: str | None = details["filename"]
+        media_mime: str | None = details["mime_type"]
+
+        if details["has_media"]:
+            try:
+                raw_bytes = client.download_any(ev.Message)
+                if raw_bytes:
+                    saved = save_raw_bytes(
+                        session_id=self.session_id,
+                        category="inbound",
+                        data=raw_bytes,
+                        filename=media_filename,
+                        mime_type=media_mime,
+                    )
+                    media_rel_path = saved.rel_path
+                    media_filename = saved.original_filename
+                    media_mime = saved.mime_type
+            except Exception as exc:
+                logger.warning("[%s] No se pudo descargar media entrante: %s", self.session_id, exc)
+
+        # Timestamp del mensaje (segundos o milisegundos)
+        raw_ts = getattr(info, "Timestamp", None)
+        occurred_at = datetime.now(timezone.utc)
+        if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+            ts_sec = raw_ts / 1000.0 if raw_ts > 1e12 else float(raw_ts)
+            try:
+                occurred_at = datetime.fromtimestamp(ts_sec, tz=timezone.utc)
+            except Exception:
+                pass
+
+        return {
+            "wa_message_id": wa_message_id,
+            "phone": phone,
+            "jid": jid_str,
+            "profile_name": None if is_from_me else push_name,
+            "is_from_me": is_from_me,
+            "message_type": details["message_type"],
+            "content": details["text"],
+            "media_rel_path": media_rel_path,
+            "media_filename": media_filename,
+            "media_mime": media_mime,
+            "occurred_at": occurred_at,
+        }
+
+    # --- Operaciones de envío thread-safe ---
+
+    async def send_typing(self, phone: str, duration_sec: float) -> None:
+        """Simula el estado 'escribiendo...' durante duration_sec antes de responder."""
+        if not self.is_connected() or duration_sec <= 0:
+            if duration_sec > 0:
+                await asyncio.sleep(duration_sec)
+            return
+
+        composing = _resolve_enum_attr(ChatPresence, "CHAT_PRESENCE_COMPOSING", "COMPOSING")
+        paused = _resolve_enum_attr(ChatPresence, "CHAT_PRESENCE_PAUSED", "PAUSED")
+        media_text = _resolve_enum_attr(ChatPresenceMedia, "CHAT_PRESENCE_MEDIA_TEXT", "TEXT")
+
+        if composing is None or media_text is None:
+            await asyncio.sleep(duration_sec)
+            return
+
+        jid = build_jid(clean_phone(phone))
+        try:
+            await asyncio.to_thread(self.client.send_chat_presence, jid, composing, media_text)
+        except Exception as exc:
+            logger.debug("[%s] No se pudo enviar presencia COMPOSING: %s", self.session_id, exc)
+
+        await asyncio.sleep(duration_sec)
+
+        if paused is not None and self.is_connected():
+            try:
+                await asyncio.to_thread(self.client.send_chat_presence, jid, paused, media_text)
+            except Exception:
+                pass
+
+    async def send_text(self, phone: str, text: str) -> str | None:
+        if not self.is_connected():
+            raise RuntimeError(f"La sesión '{self.session_id}' no está conectada a WhatsApp.")
+
+        target_phone = clean_phone(phone)
+        jid = build_jid(target_phone)
+
+        async with self._send_lock:
+            resp = await asyncio.to_thread(self.client.send_message, jid, text)
+            return str(getattr(resp, "ID", "") or "") or None
+
+    async def send_media(
+        self,
+        phone: str,
+        file_path: Path,
+        *,
+        caption: str = "",
+        mime_type: str = "",
+        media_kind: str | None = None,
+        original_filename: str | None = None,
+    ) -> str | None:
+        if not self.is_connected():
+            raise RuntimeError(f"La sesión '{self.session_id}' no está conectada a WhatsApp.")
+
+        if not file_path.exists():
+            raise FileNotFoundError(f"Archivo multimedia no encontrado: {file_path}")
+
+        target_phone = clean_phone(phone)
+        jid = build_jid(target_phone)
+        kind = media_kind or detect_media_kind(mime_type, original_filename or file_path.name)
+        filename = original_filename or file_path.name
+
+        async with self._send_lock:
+            resp = await asyncio.to_thread(
+                self._send_media_sync,
+                jid,
+                str(file_path),
+                kind,
+                caption,
+                filename,
+                mime_type,
+            )
+            return str(getattr(resp, "ID", "") or "") or None
+
+    def _send_media_sync(
+        self,
+        jid: Any,
+        file_path_str: str,
+        kind: str,
+        caption: str,
+        filename: str,
+        mime_type: str,
+    ) -> Any:
+        if kind == "image":
+            return self.client.send_image(jid, file_path_str, caption=caption or None)
+        if kind == "video":
+            return self.client.send_video(jid, file_path_str, caption=caption or None)
+        if kind == "audio":
+            is_ptt = filename.lower().endswith((".ogg", ".opus")) or "ogg" in (mime_type or "").lower()
+            resp = self.client.send_audio(jid, file_path_str, ptt=is_ptt)
+            if caption:
+                self.client.send_message(jid, caption)
+            return resp
+        # document (PDF, DOCX, XLSX, ZIP, etc.)
+        return self.client.send_document(
+            jid,
+            file_path_str,
+            caption=caption or None,
+            filename=filename,
+        )
