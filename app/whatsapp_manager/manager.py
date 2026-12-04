@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from app.config import settings
 from app.database import db_session
+from app.models.contact import Contact
 from app.models.message import Message
 from app.models.session import WhatsAppSession
 from app.services.contact_service import upsert_contact_interaction
@@ -413,10 +414,38 @@ class WhatsAppManager:
                     phone=data["phone"],
                     jid=data["jid"],
                     incoming_text=content,
+                    wa_message_id=wa_message_id,
+                    raw_chat_jid=data.get("raw_chat_jid"),
+                    raw_sender_jid=data.get("raw_sender_jid"),
                 )
             )
 
     # --- Helpers de envío unificados (registra en historial + stream WebSocket) ---
+
+    async def mark_message_read(
+        self,
+        *,
+        session_id: str,
+        contact_id: int,
+        wa_message_id: str | None,
+        chat_jid: str,
+        sender_jid: str | None = None,
+    ) -> None:
+        """Marca el mensaje como leído en WhatsApp (check azul) y limpia el contador de no leídos en la web."""
+        worker = self._workers.get(session_id)
+        if worker is not None and worker.is_connected() and wa_message_id:
+            await worker.mark_read(wa_message_id, chat_target=chat_jid, sender_target=sender_jid)
+
+        contact_dict: dict | None = None
+        with db_session() as db:
+            contact = db.get(Contact, contact_id)
+            if contact is not None and contact.session_id == session_id and contact.unread_count > 0:
+                contact.unread_count = 0
+                db.flush()
+                contact_dict = contact.to_dict()
+
+        if contact_dict is not None:
+            await ws_manager.broadcast_session(session_id, "contact_updated", contact_dict)
 
     async def send_and_record_text(
         self,

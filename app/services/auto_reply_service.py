@@ -40,8 +40,11 @@ async def handle_auto_reply(
     phone: str,
     jid: str,
     incoming_text: str,
+    wa_message_id: str | None = None,
+    raw_chat_jid: str | None = None,
+    raw_sender_jid: str | None = None,
 ) -> None:
-    """Evalúa reglas activas de la sesión y envía respuesta con delay aleatorio + 'escribiendo...'."""
+    """Evalúa reglas activas de la sesión, marca como leído y responde con delay aleatorio + 'escribiendo...'."""
     normalized_msg = normalize_text(incoming_text)
     if not normalized_msg:
         return
@@ -113,6 +116,15 @@ async def handle_auto_reply(
     )
 
     try:
+        # Marcar como leído en WhatsApp (doble check azul) y en el panel web antes de empezar a escribir
+        await whatsapp_manager.mark_message_read(
+            session_id=session_id,
+            contact_id=contact_id,
+            wa_message_id=wa_message_id,
+            chat_jid=raw_chat_jid or jid,
+            sender_jid=raw_sender_jid or raw_chat_jid or jid,
+        )
+
         # Caso 1: Solo texto
         if not attachments:
             if response_text:

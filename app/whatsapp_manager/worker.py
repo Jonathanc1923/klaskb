@@ -39,21 +39,25 @@ try:
         from neonize.utils import build_jid  # type: ignore
 
     try:
-        from neonize.utils.enum import ChatPresence, ChatPresenceMedia, Presence
+        from neonize.utils.enum import ChatPresence, ChatPresenceMedia, Presence, ReceiptType
     except ImportError:
+        ReceiptType = None  # type: ignore
         try:
-            from neonize.utils.enum import ChatPresence, ChatPresenceMedia
-
-            Presence = None  # type: ignore
+            from neonize.utils.enum import ChatPresence, ChatPresenceMedia, Presence
         except ImportError:
             try:
-                from neonize.types import ChatPresence, ChatPresenceMedia  # type: ignore
+                from neonize.utils.enum import ChatPresence, ChatPresenceMedia
 
                 Presence = None  # type: ignore
             except ImportError:
-                ChatPresence = None  # type: ignore
-                ChatPresenceMedia = None  # type: ignore
-                Presence = None  # type: ignore
+                try:
+                    from neonize.types import ChatPresence, ChatPresenceMedia  # type: ignore
+
+                    Presence = None  # type: ignore
+                except ImportError:
+                    ChatPresence = None  # type: ignore
+                    ChatPresenceMedia = None  # type: ignore
+                    Presence = None  # type: ignore
 
     NEONIZE_AVAILABLE = True
 except Exception as exc:  # pragma: no cover
@@ -61,7 +65,7 @@ except Exception as exc:  # pragma: no cover
     NewClient = None  # type: ignore
     ConnectedEv = DisconnectedEv = LoggedOutEv = MessageEv = PairStatusEv = QREv = None  # type: ignore
     build_jid = None  # type: ignore
-    ChatPresence = ChatPresenceMedia = Presence = None  # type: ignore
+    ChatPresence = ChatPresenceMedia = Presence = ReceiptType = None  # type: ignore
     logger.warning("neonize no está disponible en este entorno: %s", exc)
 
 
@@ -480,8 +484,11 @@ class SessionWorker:
             return None
 
         chat_jid_obj = getattr(source, "Chat", None)
+        sender_jid_obj = getattr(source, "Sender", None)
         chat_server = str(getattr(chat_jid_obj, "Server", "") or "")
         chat_user = str(getattr(chat_jid_obj, "User", "") or "")
+        sender_server = str(getattr(sender_jid_obj, "Server", "") or "")
+        sender_user = str(getattr(sender_jid_obj, "User", "") or "")
         is_group = bool(getattr(source, "IsGroup", False)) or chat_server == "g.us"
 
         # Ignorar grupos, estados (status@broadcast) y canales/newsletters para mantener CRM limpio
@@ -496,6 +503,9 @@ class SessionWorker:
         if resolved is None:
             return None
         phone, jid_str = resolved
+
+        raw_chat_jid = f"{clean_phone(chat_user)}@{chat_server}" if (chat_user and chat_server) else jid_str
+        raw_sender_jid = f"{clean_phone(sender_user)}@{sender_server}" if (sender_user and sender_server) else raw_chat_jid
 
         details = extract_message_details(getattr(ev, "Message", None))
 
@@ -548,6 +558,8 @@ class SessionWorker:
             "wa_message_id": wa_message_id,
             "phone": phone,
             "jid": jid_str,
+            "raw_chat_jid": raw_chat_jid,
+            "raw_sender_jid": raw_sender_jid,
             "profile_name": None if is_from_me else push_name,
             "is_from_me": is_from_me,
             "message_type": details["message_type"],
@@ -570,6 +582,29 @@ class SessionWorker:
             logger.debug("[%s] No se pudo enviar presencia AVAILABLE: %s", self.session_id, exc)
 
     # --- Operaciones de envío thread-safe ---
+
+    async def mark_read(self, message_id: str, chat_target: str, sender_target: str | None = None) -> None:
+        """Envía confirmación de lectura (doble check azul) en WhatsApp para el mensaje recibido."""
+        if not self.is_connected() or not message_id:
+            return
+        if not hasattr(self.client, "mark_read"):
+            return
+
+        chat_jid = self._build_target_jid(chat_target)
+        sender_jid = self._build_target_jid(sender_target or chat_target)
+        read_receipt = _resolve_enum_attr(ReceiptType, "READ", "RECEIPT_TYPE_READ")
+
+        def _do_mark_read() -> None:
+            if read_receipt is not None:
+                self.client.mark_read(message_id, chat=chat_jid, sender=sender_jid, receipt=read_receipt)
+            else:
+                self.client.mark_read(message_id, chat=chat_jid, sender=sender_jid)
+
+        try:
+            await asyncio.to_thread(_do_mark_read)
+            logger.info("[%s] Mensaje %s marcado como leído en WhatsApp (%s)", self.session_id, message_id, chat_target)
+        except Exception as exc:
+            logger.warning("[%s] No se pudo marcar como leído %s (%s): %s", self.session_id, message_id, chat_target, exc)
 
     async def send_typing(self, target: str, duration_sec: float, *, is_audio: bool = False) -> None:
         """Simula el estado 'escribiendo...' (o 'grabando audio...') durante duration_sec."""
