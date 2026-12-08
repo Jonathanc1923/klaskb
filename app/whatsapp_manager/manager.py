@@ -17,6 +17,7 @@ from app.models.message import Message
 from app.models.session import WhatsAppSession
 from app.services.contact_service import upsert_contact_interaction
 from app.services.media_service import purge_session_storage
+from app.services.storage_service import checkpoint_db_wal, cleanup_disk_space, get_disk_usage
 from app.services.ws_manager import ws_manager
 from app.whatsapp_manager.worker import SessionWorker
 
@@ -90,34 +91,122 @@ class WhatsAppManager:
                     )
 
     async def _watchdog_loop(self) -> None:
-        """Watchdog 24/7: verifica sesiones activas y reconecta automáticamente si alguna se cae."""
-        check_interval = min(settings.watchdog_interval_sec, 5)
+        """
+        Watchdog 24/7:
+        - Comprueba continuamente si cada sesión activa sigue conectada realmente a WhatsApp.
+        - Si una sesión se desconectó o perdió autenticación, limpia credenciales inválidas
+          y genera un código QR nuevo automáticamente.
+        - Protege el disco persistente compactando WAL y limpiando media entrante antigua
+          antes de que SQLite pueda quedarse sin espacio.
+        """
+        check_interval = min(settings.watchdog_interval_sec, 6)
+        last_storage_check = 0.0
+
         while self._running:
             try:
                 await asyncio.sleep(check_interval)
+                now_mono = time.monotonic()
+
+                # Mantenimiento automático de disco cada 3 minutos (evita 'database or disk is full')
+                if now_mono - last_storage_check >= 180.0:
+                    last_storage_check = now_mono
+                    stats = get_disk_usage()
+                    if stats["is_critical"] or stats["used_percent"] >= 82.0:
+                        await asyncio.to_thread(cleanup_disk_space, target_free_mb=250, max_used_percent=72.0)
+                    else:
+                        await asyncio.to_thread(checkpoint_db_wal)
+
                 with db_session() as db:
                     active_sessions = db.execute(
-                        select(WhatsAppSession).where(
-                            WhatsAppSession.is_paused.is_(False),
-                            WhatsAppSession.status != "logged_out",
-                        )
+                        select(WhatsAppSession).where(WhatsAppSession.is_paused.is_(False))
                     ).scalars().all()
-                    active_ids = [s.id for s in active_sessions]
+                    session_rows = [(s.id, s.status) for s in active_sessions]
 
-                now_mono = time.monotonic()
-                for sid in active_ids:
+                for sid, db_status in session_rows:
                     worker = self._workers.get(sid)
+
+                    # 1. Sin worker -> arrancar (si quedó en logged_out, limpiar creds para emitir QR nuevo)
                     if worker is None:
-                        logger.info("[Watchdog] Iniciando worker faltante para sesión %s", sid)
+                        if db_status == "logged_out":
+                            self._wipe_session_credentials(sid)
+                        logger.info("[Watchdog] Iniciando worker para sesión %s (estado DB=%s)", sid, db_status)
                         await self.start_session(sid)
-                    elif not worker.is_alive() and not worker.stop_requested.is_set():
+                        continue
+
+                    # 2. Sesión cerrada desde WhatsApp -> regenerar QR automáticamente
+                    if worker.needs_fresh_qr:
+                        logger.warning("[Watchdog] Sesión %s requiere QR nuevo; reiniciando emparejamiento...", sid)
+                        await self.force_new_qr(sid)
+                        continue
+
+                    # 3. Hilo muerto sin estar pausada -> reconectar (tras 3 fallos seguidos, pedir QR nuevo)
+                    if not worker.is_alive() and not worker.stop_requested.is_set():
                         if now_mono >= worker.next_retry_at:
-                            logger.info("[Watchdog] Reconectando sesión %s (intento %d)", sid, worker.retry_count + 1)
+                            if worker.retry_count >= 3:
+                                logger.warning(
+                                    "[Watchdog] Sesión %s falló %d reconexiones; limpiando credenciales para generar QR nuevo.",
+                                    sid,
+                                    worker.retry_count,
+                                )
+                                await self.force_new_qr(sid)
+                            else:
+                                logger.info("[Watchdog] Reconectando sesión %s (intento %d)", sid, worker.retry_count + 1)
+                                worker.start()
+                        continue
+
+                    # 4. Atascada en 'connecting' > 40s sin conectar ni generar QR -> reiniciar limpio
+                    if worker.status == "connecting" and (now_mono - worker.state_changed_at) >= 40.0:
+                        logger.warning("[Watchdog] Sesión %s atascada en 'connecting' (>40s); reiniciando...", sid)
+                        if worker.retry_count >= 2:
+                            await self.force_new_qr(sid)
+                        else:
+                            worker.stop(mark_paused=False)
+                            await asyncio.sleep(0.3)
+                            worker.retry_count += 1
                             worker.start()
+                        continue
+
+                    # 5. Sonda REAL de conexión cada 45s para sesiones que figuran 'connected'
+                    if worker.status == "connected" and (now_mono - worker.last_verified_at) >= 45.0:
+                        ok, is_logged_out = await worker.probe_real_connection()
+                        if ok:
+                            worker.consecutive_probe_failures = 0
+                            worker.last_verified_at = now_mono
+                        else:
+                            worker.consecutive_probe_failures += 1
+                            worker.last_verified_at = now_mono
+                            if is_logged_out or worker.consecutive_probe_failures >= 2:
+                                logger.warning(
+                                    "[Watchdog] Sesión %s dejó de estar conectada realmente (logged_out=%s, fallos=%d). Regenerando...",
+                                    sid,
+                                    is_logged_out,
+                                    worker.consecutive_probe_failures,
+                                )
+                                if is_logged_out:
+                                    await self.force_new_qr(sid)
+                                else:
+                                    worker.stop(mark_paused=False)
+                                    await asyncio.sleep(0.3)
+                                    self._workers.pop(sid, None)
+                                    await self._handle_status_change(
+                                        sid,
+                                        "disconnected",
+                                        worker.phone_number,
+                                        "Conexión perdida. Reconectando automáticamente...",
+                                    )
+                                    await self.start_session(sid)
             except asyncio.CancelledError:
                 break
             except Exception:
                 logger.exception("[Watchdog] Error inesperado en ciclo de monitoreo")
+
+    def _wipe_session_credentials(self, session_id: str) -> None:
+        db_file = settings.session_db_path(session_id)
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                Path(f"{db_file}{suffix}").unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def get_worker(self, session_id: str) -> SessionWorker | None:
         return self._workers.get(session_id)
@@ -140,16 +229,19 @@ class WhatsAppManager:
         """Fuerza la regeneración inmediata de un nuevo QR si la sesión aún no está vinculada."""
         worker = self._workers.get(session_id)
         if worker is not None and worker.is_connected():
-            with db_session() as db:
-                rec = db.get(WhatsAppSession, session_id)
-                if rec is None:
-                    raise ValueError(f"Sesión '{session_id}' no encontrada")
-                return {**rec.to_dict(qr_data_uri=None), **self.get_qr_info(session_id)}
+            ok, is_logged_out = await worker.probe_real_connection()
+            if ok:
+                with db_session() as db:
+                    rec = db.get(WhatsAppSession, session_id)
+                    if rec is None:
+                        raise ValueError(f"Sesión '{session_id}' no encontrada")
+                    return {**rec.to_dict(qr_data_uri=None), **self.get_qr_info(session_id)}
+            if is_logged_out:
+                return await self.force_new_qr(session_id)
 
         if worker is not None:
             worker.stop(mark_paused=False)
             await asyncio.sleep(0.4)
-            # Descartar referencia antigua para arrancar un hilo limpio inmediatamente
             self._workers.pop(session_id, None)
 
         await self.start_session(session_id)
@@ -159,7 +251,62 @@ class WhatsAppManager:
                 raise ValueError(f"Sesión '{session_id}' no encontrada")
             return {**rec.to_dict(qr_data_uri=self.get_qr(session_id)), **self.get_qr_info(session_id)}
 
+    async def force_new_qr(self, session_id: str) -> dict:
+        """
+        Descarta las credenciales de WhatsApp (neonize.db) conservando chats/clientes/reglas
+        y reinicia el worker para emitir un código QR nuevo inmediatamente.
+        """
+        worker = self._workers.pop(session_id, None)
+        if worker is not None:
+            worker.stop(mark_paused=False)
+            await asyncio.sleep(0.4)
+
+        self._wipe_session_credentials(session_id)
+
+        with db_session() as db:
+            rec = db.get(WhatsAppSession, session_id)
+            if rec is None:
+                raise ValueError(f"Sesión '{session_id}' no encontrada")
+            rec.is_paused = False
+            rec.status = "connecting"
+            rec.last_error = None
+            payload = {**rec.to_dict(qr_data_uri=None), **self.get_qr_info(session_id)}
+
+        await ws_manager.broadcast_session_and_global(session_id, "session_status", payload)
+        await self.start_session(session_id)
+        return payload
+
+    async def verify_session_now(self, session_id: str) -> dict:
+        """Ejecuta una verificación real inmediata; si está desconectada, inicia reconexión / QR nuevo."""
+        worker = self._workers.get(session_id)
+        if worker is None:
+            await self.start_session(session_id)
+        elif worker.status == "connected":
+            ok, is_logged_out = await worker.probe_real_connection()
+            if ok:
+                worker.last_verified_at = time.monotonic()
+                worker.consecutive_probe_failures = 0
+            elif is_logged_out:
+                return await self.force_new_qr(session_id)
+            else:
+                worker.stop(mark_paused=False)
+                await asyncio.sleep(0.3)
+                self._workers.pop(session_id, None)
+                await self.start_session(session_id)
+        elif not worker.is_alive():
+            await self.start_session(session_id)
+
+        with db_session() as db:
+            rec = db.get(WhatsAppSession, session_id)
+            if rec is None:
+                raise ValueError(f"Sesión '{session_id}' no encontrada")
+            return {**rec.to_dict(qr_data_uri=self.get_qr(session_id)), **self.get_qr_info(session_id)}
+
     async def create_session(self, name: str, auto_connect: bool = True) -> dict:
+        # Si el disco está crítico, liberar espacio antes de escribir en SQLite
+        if get_disk_usage()["is_critical"]:
+            await asyncio.to_thread(cleanup_disk_space, target_free_mb=250, max_used_percent=72.0)
+
         session_id = f"wa_{uuid.uuid4().hex[:10]}"
         settings.session_dir(session_id)
         settings.session_media_dir(session_id)
@@ -183,7 +330,7 @@ class WhatsAppManager:
             with db_session() as db:
                 refreshed = db.get(WhatsAppSession, session_id)
                 if refreshed:
-                    payload = refreshed.to_dict(qr_data_uri=self.get_qr(session_id))
+                    payload = {**refreshed.to_dict(qr_data_uri=self.get_qr(session_id)), **self.get_qr_info(session_id)}
 
         return payload
 
@@ -261,7 +408,7 @@ class WhatsAppManager:
         return payload
 
     async def delete_session(self, session_id: str) -> None:
-        # Detener campañas activas de remarketing de esta sesión
+        # 1. Detener campañas activas de remarketing y worker de esta sesión
         from app.services.remarketing_service import remarketing_manager
 
         await remarketing_manager.cancel_session_campaigns(session_id)
@@ -269,14 +416,28 @@ class WhatsAppManager:
         worker = self._workers.pop(session_id, None)
         if worker is not None:
             worker.stop(mark_paused=True)
+            await asyncio.sleep(0.3)
 
-        with db_session() as db:
-            record = db.get(WhatsAppSession, session_id)
-            if record is not None:
-                db.delete(record)
-
-        # Limpiar completamente carpetas aisladas de sesión y media
+        # 2. Purgar PRIMERO los archivos en disco (sesión + media) para liberar espacio inmediato
+        #    y evitar que SQLite falle con 'database or disk is full' al ejecutar DELETE.
         await asyncio.to_thread(purge_session_storage, session_id)
+        await asyncio.to_thread(checkpoint_db_wal)
+
+        # 3. Eliminar el registro en BD (con reintento tras limpieza si el disco seguía lleno)
+        try:
+            with db_session() as db:
+                record = db.get(WhatsAppSession, session_id)
+                if record is not None:
+                    db.delete(record)
+        except Exception as exc:
+            logger.warning("[%s] Error al borrar en BD (%s); liberando espacio y reintentando...", session_id, exc)
+            await asyncio.to_thread(cleanup_disk_space, target_free_mb=250, max_used_percent=70.0)
+            with db_session() as db:
+                record = db.get(WhatsAppSession, session_id)
+                if record is not None:
+                    db.delete(record)
+
+        await asyncio.to_thread(checkpoint_db_wal)
         await ws_manager.broadcast_global("session_deleted", {"id": session_id})
 
     # --- Callbacks puenteados desde SessionWorker ---

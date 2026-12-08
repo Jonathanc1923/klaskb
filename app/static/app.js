@@ -11,6 +11,8 @@ function whatsappApp(initialToday) {
         sessionWs: null,
         globalWsPing: null,
         sessionWsPing: null,
+        storage: null,
+        cleaningStorage: false,
 
         // --- Modales de sesión y QR ---
         showNewSessionModal: false,
@@ -115,13 +117,35 @@ function whatsappApp(initialToday) {
         // --- Ciclo de vida ---
         async init() {
             this.bindMobileViewport();
-            await this.fetchSessions();
+            await Promise.all([this.fetchSessions(), this.fetchStorage()]);
             this.connectGlobalWs();
+
+            setInterval(() => this.fetchStorage(), 60000);
 
             if (this.sessions.length > 0) {
                 const saved = localStorage.getItem('wa_active_session_id');
                 const found = this.sessions.find(s => s.id === saved);
                 await this.selectSession(found ? found.id : this.sessions[0].id);
+            }
+        },
+
+        async fetchStorage() {
+            try {
+                this.storage = await this.api('/api/system/storage');
+            } catch (_) {}
+        },
+
+        async cleanupStorage(aggressive = true) {
+            if (this.cleaningStorage) return;
+            this.cleaningStorage = true;
+            try {
+                const res = await this.api(`/api/system/cleanup?aggressive=${aggressive}`, { method: 'POST' });
+                if (res.storage) this.storage = res.storage;
+                this.notify(`Limpieza completada: ${res.freed_mb} MB liberados (${res.deleted_files} archivos)`, 'success');
+            } catch (e) {
+                this.notify(e.message, 'error');
+            } finally {
+                this.cleaningStorage = false;
             }
         },
 
@@ -494,6 +518,31 @@ function whatsappApp(initialToday) {
             }
         },
 
+        async forceNewQr(sessionId) {
+            try {
+                await this.api(`/api/sessions/${sessionId}/force-new-qr`, { method: 'POST' });
+                this.openQrModal(sessionId);
+                this.notify('Generando código QR nuevo (conservando chats y reglas)...', 'info');
+            } catch (e) {
+                this.notify(e.message, 'error');
+            }
+        },
+
+        async verifySession(sessionId) {
+            try {
+                const res = await this.api(`/api/sessions/${sessionId}/verify`, { method: 'POST' });
+                this._syncSessionUpdate(res, 'session_status');
+                if (res.status === 'connected') {
+                    this.notify('Sesión verificada: conectada y activa en WhatsApp', 'success');
+                } else {
+                    this.openQrModal(sessionId);
+                    this.notify('Sesión desconectada: regenerando conexión / QR...', 'info');
+                }
+            } catch (e) {
+                this.notify(e.message, 'error');
+            }
+        },
+
         async pauseSession(sessionId) {
             try {
                 await this.api(`/api/sessions/${sessionId}/pause`, { method: 'POST' });
@@ -544,6 +593,7 @@ function whatsappApp(initialToday) {
             }
             try {
                 await this.api(`/api/sessions/${session.id}`, { method: 'DELETE' });
+                await Promise.all([this.fetchSessions(), this.fetchStorage()]);
                 this.notify('Sesión y datos aislados eliminados', 'success');
             } catch (e) {
                 this.notify(e.message, 'error');

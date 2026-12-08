@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable
 
 from app.config import settings
 from app.services.media_service import detect_media_kind, save_raw_bytes
+from app.services.storage_service import cleanup_disk_space, has_enough_disk_space
 from app.whatsapp_manager.utils import clean_phone, extract_message_details, qr_bytes_to_data_uri
 
 logger = logging.getLogger(__name__)
@@ -123,12 +124,62 @@ class SessionWorker:
         self.last_error: str | None = None
         self.retry_count: int = 0
         self.next_retry_at: float = 0.0
+        self.state_changed_at: float = time.monotonic()
+        self.last_verified_at: float = 0.0
+        self.consecutive_probe_failures: int = 0
+        self.needs_fresh_qr: bool = False
 
     def is_alive(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
 
     def is_connected(self) -> bool:
-        return self.status == "connected" and self.client is not None
+        if self.status != "connected" or self.client is None or not self.is_alive():
+            return False
+        client_flag = getattr(self.client, "connected", True)
+        if isinstance(client_flag, bool) and not client_flag:
+            return False
+        return True
+
+    def wipe_credentials(self) -> None:
+        """Elimina credenciales locales neonize.db* para forzar la generación de un QR nuevo."""
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    async def probe_real_connection(self) -> tuple[bool, bool]:
+        """
+        Comprueba realmente contra WhatsApp si la sesión sigue activa.
+        Retorna (is_really_connected, is_logged_out).
+        """
+        if self.client is None or not self.is_alive():
+            return False, False
+
+        client_flag = getattr(self.client, "connected", None)
+        if isinstance(client_flag, bool) and not client_flag:
+            return False, False
+
+        if not hasattr(self.client, "send_presence"):
+            return self.status == "connected", False
+
+        avail = _resolve_enum_attr(Presence, "AVAILABLE", "PRESENCE_AVAILABLE")
+
+        def _do_probe() -> tuple[bool, bool]:
+            try:
+                self.client.send_presence(avail if avail is not None else "available")
+                return True, False
+            except Exception as exc:
+                msg = str(exc).lower()
+                logged_out = any(
+                    tok in msg
+                    for tok in ("logged out", "not logged in", "unauthorized", "401", "no device", "unpaired")
+                )
+                logger.warning("[%s] Sonda de conexión falló: %s (logged_out=%s)", self.session_id, exc, logged_out)
+                return False, logged_out
+
+        return await asyncio.to_thread(_do_probe)
 
     def _schedule_async(self, coro: Awaitable[Any]) -> None:
         if self.loop.is_closed():
@@ -160,6 +211,8 @@ class SessionWorker:
         self.qr_data_uri = None
         self._last_qr_raw = None
         self.status = "connecting"
+        self.state_changed_at = time.monotonic()
+        self.consecutive_probe_failures = 0
         self.last_error = None
         self._schedule_async(self._on_status_change(self.session_id, "connecting", self.phone_number, None))
 
@@ -303,6 +356,10 @@ class SessionWorker:
             self.qr_data_uri = None
             self._last_qr_raw = None
             self.status = "connected"
+            self.state_changed_at = time.monotonic()
+            self.last_verified_at = time.monotonic()
+            self.consecutive_probe_failures = 0
+            self.needs_fresh_qr = False
             self.last_error = None
             self.retry_count = 0
             self.next_retry_at = 0.0
@@ -342,19 +399,30 @@ class SessionWorker:
                 self._on_status_change(self.session_id, "disconnected", self.phone_number, None)
             )
 
-        # 5. Evento sesión cerrada desde el teléfono
+        # 5. Evento sesión cerrada desde el teléfono -> limpiar credenciales y generar QR nuevo automáticamente
         @client.event(LoggedOutEv)
         def on_logged_out(_client: Any, _ev: Any) -> None:
-            self.stop_requested.set()
             self.qr_data_uri = None
+            self._last_qr_raw = None
             self.status = "logged_out"
-            logger.warning("[%s] Sesión cerrada desde el dispositivo (LoggedOutEv)", self.session_id)
+            self.state_changed_at = time.monotonic()
+            self.needs_fresh_qr = True
+            self.retry_count = 0
+            self.next_retry_at = time.monotonic() + 2.0
+            logger.warning(
+                "[%s] Sesión desconectada/cerrada en WhatsApp (LoggedOutEv). Se generará un nuevo QR automáticamente.",
+                self.session_id,
+            )
+            try:
+                _client.disconnect()
+            except Exception:
+                pass
             self._schedule_async(
                 self._on_status_change(
                     self.session_id,
-                    "logged_out",
+                    "disconnected",
                     self.phone_number,
-                    "Sesión cerrada desde WhatsApp. Reconecta para generar un nuevo QR.",
+                    "Sesión desconectada en WhatsApp. Generando un nuevo código QR automáticamente...",
                 )
             )
 
@@ -528,21 +596,29 @@ class SessionWorker:
         media_mime: str | None = details["mime_type"]
 
         if details["has_media"]:
-            try:
-                raw_bytes = client.download_any(ev.Message)
-                if raw_bytes:
-                    saved = save_raw_bytes(
-                        session_id=self.session_id,
-                        category="inbound",
-                        data=raw_bytes,
-                        filename=media_filename,
-                        mime_type=media_mime,
-                    )
-                    media_rel_path = saved.rel_path
-                    media_filename = saved.original_filename
-                    media_mime = saved.mime_type
-            except Exception as exc:
-                logger.warning("[%s] No se pudo descargar media entrante: %s", self.session_id, exc)
+            if not has_enough_disk_space(min_free_mb=120):
+                cleanup_disk_space(target_free_mb=220, max_used_percent=75.0)
+            if has_enough_disk_space(min_free_mb=80):
+                try:
+                    raw_bytes = client.download_any(ev.Message)
+                    if raw_bytes:
+                        saved = save_raw_bytes(
+                            session_id=self.session_id,
+                            category="inbound",
+                            data=raw_bytes,
+                            filename=media_filename,
+                            mime_type=media_mime,
+                        )
+                        media_rel_path = saved.rel_path
+                        media_filename = saved.original_filename
+                        media_mime = saved.mime_type
+                except Exception as exc:
+                    logger.warning("[%s] No se pudo descargar media entrante: %s", self.session_id, exc)
+            else:
+                logger.warning(
+                    "[%s] Disco con poco espacio (<80MB); se omitió descarga de media entrante para proteger la BD.",
+                    self.session_id,
+                )
 
         # Timestamp del mensaje (segundos o milisegundos)
         raw_ts = getattr(info, "Timestamp", None)

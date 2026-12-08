@@ -23,6 +23,7 @@ from app.routes import (
     ws_router,
 )
 from app.services.remarketing_service import remarketing_manager
+from app.services.storage_service import emergency_startup_cleanup
 from app.whatsapp_manager.manager import whatsapp_manager
 
 logging.basicConfig(
@@ -40,6 +41,8 @@ STATIC_DIR = APP_DIR / "static"
 async def lifespan(_app: FastAPI):
     logger.info("Iniciando plataforma WhatsApp Multi-Sesión (DATA_DIR=%s)", settings.data_dir)
     settings.ensure_directories()
+    # Liberar espacio antes de escribir en SQLite si el disco persistente quedó lleno
+    emergency_startup_cleanup()
     init_db()
     await remarketing_manager.startup()
     await whatsapp_manager.startup()

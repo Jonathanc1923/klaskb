@@ -33,12 +33,15 @@ def _get_session_or_404(db: Session, session_id: str) -> WhatsAppSession:
 @router.get("")
 def list_sessions(db: Session = Depends(get_db)):
     records = db.execute(select(WhatsAppSession).order_by(desc(WhatsAppSession.created_at))).scalars().all()
-    return [r.to_dict(qr_data_uri=whatsapp_manager.get_qr(r.id)) for r in records]
+    return [{**r.to_dict(qr_data_uri=whatsapp_manager.get_qr(r.id)), **whatsapp_manager.get_qr_info(r.id)} for r in records]
 
 
 @router.post("", status_code=201)
 async def create_session(body: SessionCreateRequest):
-    return await whatsapp_manager.create_session(name=body.name, auto_connect=body.auto_connect)
+    try:
+        return await whatsapp_manager.create_session(name=body.name, auto_connect=body.auto_connect)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"No se pudo crear la sesión: {exc}") from exc
 
 
 @router.get("/{session_id}")
@@ -107,8 +110,24 @@ async def refresh_session_qr(session_id: str, db: Session = Depends(get_db)):
     return await whatsapp_manager.refresh_qr(session_id)
 
 
-@router.delete("/{session_id}")
-async def delete_session(session_id: str, db: Session = Depends(get_db)):
+@router.post("/{session_id}/force-new-qr")
+async def force_new_qr(session_id: str, db: Session = Depends(get_db)):
+    """Limpia credenciales locales (conserva chats y reglas) y genera un QR nuevo inmediatamente."""
     _get_session_or_404(db, session_id)
-    await whatsapp_manager.delete_session(session_id)
-    return {"deleted": True, "id": session_id}
+    return await whatsapp_manager.force_new_qr(session_id)
+
+
+@router.post("/{session_id}/verify")
+async def verify_session(session_id: str, db: Session = Depends(get_db)):
+    """Verifica contra WhatsApp si la sesión sigue realmente conectada; si no, inicia reconexión/QR."""
+    _get_session_or_404(db, session_id)
+    return await whatsapp_manager.verify_session_now(session_id)
+
+
+@router.delete("/{session_id}")
+async def delete_session(session_id: str):
+    try:
+        await whatsapp_manager.delete_session(session_id)
+        return {"deleted": True, "id": session_id}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"No se pudo eliminar la sesión: {exc}") from exc

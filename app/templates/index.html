@@ -6,8 +6,8 @@
     <title>WA Suite 24/7 — Multisesión, Auto-Respuestas & Remarketing</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
-    <link rel="stylesheet" href="/static/styles.css?v=4" />
-    <script src="/static/app.js?v=4"></script>
+    <link rel="stylesheet" href="/static/styles.css?v=5" />
+    <script src="/static/app.js?v=5"></script>
 </head>
 <body class="bg-slate-950 text-slate-100 antialiased app-viewport overflow-hidden"
       x-data="whatsappApp('{{ today_str }}')"
@@ -108,6 +108,11 @@
                                     Conectar
                                 </button>
                             </template>
+                            <button @click="forceNewQr(sess.id)"
+                                    class="text-[11px] px-2 py-1 rounded-lg bg-slate-800 hover:bg-amber-500/20 text-slate-300 hover:text-amber-300"
+                                    title="Generar nuevo QR (conserva chats y reglas)">
+                                ↻ QR
+                            </button>
                             <button @click="deleteSession(sess)"
                                     class="ml-auto text-[11px] px-2 py-1 rounded-lg text-rose-400 hover:bg-rose-500/15"
                                     title="Eliminar sesión">
@@ -117,6 +122,31 @@
                     </div>
                 </template>
             </div>
+
+            <!-- Monitor de Almacenamiento Persistente (evita 'database or disk is full') -->
+            <template x-if="storage">
+                <div class="p-3 border-t border-slate-800 bg-slate-950/60 space-y-2 text-[11px] shrink-0">
+                    <div class="flex items-center justify-between">
+                        <span class="text-slate-400 font-medium">Disco persistente</span>
+                        <span class="font-semibold"
+                              :class="storage.is_critical ? 'text-rose-400' : storage.is_warning ? 'text-amber-300' : 'text-emerald-400'"
+                              x-text="storage.used_percent + '% (' + storage.free_mb + ' MB libres)'"></span>
+                    </div>
+                    <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                        <div class="h-full transition-all"
+                             :class="storage.is_critical ? 'bg-rose-500' : storage.is_warning ? 'bg-amber-400' : 'bg-emerald-500'"
+                             :style="'width:' + Math.min(storage.used_percent, 100) + '%'"></div>
+                    </div>
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-slate-500 truncate" x-text="'Media recibida: ' + (storage.inbound_media_mb ?? 0) + ' MB'"></span>
+                        <button @click="cleanupStorage(true)"
+                                :disabled="cleaningStorage"
+                                class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium shrink-0">
+                            <span x-text="cleaningStorage ? 'Limpiando...' : '🧹 Liberar'"></span>
+                        </button>
+                    </div>
+                </div>
+            </template>
         </aside>
 
         <!-- Backdrop móvil -->
@@ -168,6 +198,14 @@
                             <button @click="openQrModal(activeSession.id)"
                                     class="text-xs px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold">
                                 Escanear QR
+                            </button>
+                        </template>
+
+                        <template x-if="activeSession.status === 'connected'">
+                            <button @click="verifySession(activeSession.id)"
+                                    class="hidden sm:inline-flex text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300"
+                                    title="Comprobar conexión real con WhatsApp">
+                                ↻ Verificar
                             </button>
                         </template>
 
